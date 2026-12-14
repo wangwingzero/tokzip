@@ -71,12 +71,23 @@ func TestClientStartupOptions(test *testing.T) {
 				}
 				return
 			}
-			want := "-config\n" + config
+			want := []string{"-config", config}
 			if scenario.custom {
-				want += "\n-data-dir\n" + directory
+				want = append(want, "-data-dir", directory)
 			}
-			if err != nil || string(marker) != want {
-				test.Fatalf("client arguments=%q, err=%v; want %q", marker, err, want)
+			actual := strings.Split(string(marker), "\n")
+			if err != nil || len(actual) != len(want) {
+				test.Fatalf("client arguments=%q, err=%v; want %q", actual, err, want)
+			}
+			for index := 0; index < len(want); index += 2 {
+				if actual[index] != want[index] || !filepath.IsAbs(actual[index+1]) {
+					test.Fatalf("client arguments=%q; want ordered flags and absolute paths for %q", actual, want)
+				}
+				gotFile, gotErr := os.Stat(actual[index+1])
+				wantFile, wantErr := os.Stat(want[index+1])
+				if gotErr != nil || wantErr != nil || !os.SameFile(gotFile, wantFile) {
+					test.Fatalf("%s: got %q (%v), want %q (%v)", want[index], actual[index+1], gotErr, want[index+1], wantErr)
+				}
 			}
 		})
 	}

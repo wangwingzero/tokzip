@@ -824,7 +824,7 @@ function Get-ClientProxyStatus {
             Running      = $false
             OnListen     = 0
             OnUpstream   = 0
-            ShortText    = '未运行(按A启)'
+            ShortText    = if (Test-Path -LiteralPath $LaunchExe) { '未运行(按A启)' } else { '未运行(无启动器)' }
             Color        = 'DarkGray'
         }
     }
@@ -1301,7 +1301,7 @@ function Render-MonitorDashboard {
     $footerLines = New-Object System.Collections.Generic.List[object]
     $footerLines.Add((New-DisplayLine -Text ('-' * $sepWidth) -Color 'DarkCyan'))
     $footerLines.Add((New-DisplayLine -Text '  [Space/P]暂停 [D]总览/明细 [F]仅推理/全部 [上下/JK/Pg]翻页 [W]网页看板' -Color 'White'))
-    $controls = if (-not $canControl) { '实例未就绪，启动与控制已禁用' } elseif ($MonitorOnly) { '[H]中继体检 [M]切模式' } else { '[A]启动客户端 [H]中继体检 [M]切模式' }
+    $controls = if (-not $canControl) { '实例未就绪，启动与控制已禁用' } elseif ($MonitorOnly -or -not (Test-Path -LiteralPath $LaunchExe)) { '[H]中继体检 [M]切模式' } else { '[A]启动应用 [H]中继体检 [M]切模式' }
     $footerLines.Add((New-DisplayLine -Text "  $controls [R]刷新 [Q]仅退出监控" -Color 'White'))
     if ($Once) { $footerLines.Clear() }
 

@@ -25,7 +25,9 @@ if ($DataDir -notmatch '^[A-Za-z]:\\.+' -or -not [IO.Directory]::Exists($DataDir
 $monitor = Join-Path $PSScriptRoot 'monitor.ps1'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $required = @($monitor, $powershell, (Join-Path $DataDir 'tokzip-client.exe'), (Join-Path $DataDir 'config.json'))
-if (-not $MonitorOnly -and -not $OpenDashboard) { $required += Join-Path $DataDir 'tokzip-launch.exe' }
+if ($TargetExe -or (-not $MonitorOnly -and -not $OpenDashboard -and -not $LegacyAgy)) {
+    $required += Join-Path $DataDir 'tokzip-launch.exe'
+}
 foreach ($file in $required) {
     if (-not [IO.File]::Exists($file)) { throw "Missing required file: $file" }
 }
@@ -55,15 +57,21 @@ try {
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut($temporary)
     $link.TargetPath = $powershell
-    $link.Arguments = $arguments
-    $link.WorkingDirectory = $DataDir
-    $link.Description = "TokZip · $Name"
     $link.WindowStyle = 1
     $link.Save()
-    $saved = $shell.CreateShortcut($temporary)
-    if ($saved.TargetPath -ne $powershell -or $saved.Arguments -cne $arguments -or $saved.WorkingDirectory -ne $DataDir) {
-        throw 'Shortcut verification failed. Check the installation path and its length.'
-    }
+    $directory = (New-Object -ComObject Shell.Application).NameSpace($folder)
+    $fileName = [IO.Path]::GetFileName($temporary)
+    $native = $directory.ParseName($fileName).GetLink
+    $native.WorkingDirectory = $DataDir
+    $native.Arguments = $arguments
+    $native.Description = "TokZip · $Name"
+    $native.Save()
+    $savedFile = $directory.ParseName($fileName)
+    $saved = $savedFile.GetLink
+    if ($saved.Path -ne $powershell) { throw 'Shortcut target verification failed.' }
+    if ($saved.WorkingDirectory -ne $DataDir) { throw 'Shortcut working directory verification failed.' }
+    $savedArguments = [string]$savedFile.ExtendedProperty('System.Link.Arguments')
+    if ($savedArguments -cne $arguments) { throw "Shortcut argument mismatch: expected $($arguments.Length) characters, read $($savedArguments.Length)." }
     [IO.File]::Move($temporary, $OutputPath)
     Get-Item -LiteralPath $OutputPath
 } finally {

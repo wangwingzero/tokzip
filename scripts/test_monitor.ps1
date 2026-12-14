@@ -16,7 +16,11 @@ function Assert-Check {
     $script:Checks++
 }
 
-function Test-Path { param($LiteralPath) return $LiteralPath -in $ClientCfg,$ClientExe,$LaunchExe,$TargetExe }
+function Test-Path {
+    param($LiteralPath)
+    if ($script:LauncherAbsent -and $LiteralPath -eq $LaunchExe) { return $false }
+    return $LiteralPath -in $ClientCfg,$ClientExe,$LaunchExe,$TargetExe
+}
 function Get-Content { return $script:ConfigJson }
 function Get-NetTCPConnection {
     param($State)
@@ -270,6 +274,9 @@ Assert-Check ($script:DesktopLookups -eq $beforeLookups -and $script:Launches -e
 Assert-Check ($script:Screen -notmatch '\[A\]|按A启' -and $script:Screen -match '仅监控') 'MonitorOnly display must omit desktop launch controls'
 $MonitorOnly = $false
 $script:DesktopProcesses = @()
+$script:LauncherAbsent = $true
+Assert-Check ((Get-ClientProxyStatus).ShortText -notmatch '按A启') 'No launch prompt without the optional GUI launcher'
+$script:LauncherAbsent = $false
 $script:ExitCode = 3
 Invoke-LaunchTargetHotkey
 Assert-Check ($script:LastLaunch.Contains('--exec "C:\Client Tools\example.exe"') -and $script:LastLaunch.Contains('--client-dir') -and $script:LastLaunch.Contains('--proxy')) 'Custom launch must preserve all arguments'
