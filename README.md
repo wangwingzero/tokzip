@@ -2,11 +2,18 @@
 
 **简体中文** · [English](README_EN.md)
 
-**把这一句话复制给能操作终端的 AI 助手：**
+## AI 负责安装配置，你只管双击使用
+
+**不用自己挑安装包，也不用改配置。** 看到 `amd64`、`arm64` 这些文件名，直接跳过就好。把下面这段话复制给能操作终端的 AI 助手，让它帮你选对版本、下载并校验。
 
 ```text
-请按 https://raw.githubusercontent.com/wangwingzero/tokzip/main/AI_DEPLOY.md 为我的 Agent 配置 TokZip，只问缺失的必要信息，列出改动并等我明确同意后再执行，完成后帮我验证效果，若是 Windows 则在桌面创建可双击打开的监控台。
+请按这份手册，为我常用的 AI 工具安装并配置 TokZip：
+https://raw.githubusercontent.com/wangwingzero/tokzip/main/AI_DEPLOY.md
+只问必要信息，说明改动并等我同意后再执行。帮我验证加速效果，告诉我怎么恢复原设置。
+如果是 Windows，请在桌面创建能双击打开的监控台快捷方式。
 ```
+
+配好后，**Windows 用户双击桌面上的 TokZip 监控台即可**，不用每次再找 AI。用命令行、macOS 或 Linux 的朋友，按 AI 给你的启动方式使用。
 
 TokZip 减少 AI 编程助手反复上传长对话、代码和文件的流量，适合上传慢或按流量计费的网络。**省的是传输字节，不是模型 Token 或 API 账单。** 需要一台你信任的 Linux 中继，或已有的兼容中继。
 

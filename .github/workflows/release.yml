@@ -153,6 +153,22 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           target_commitish: ${{ steps.source.outputs.commit }}
+          body: |
+            ## AI 负责安装配置，你只管双击使用
+
+            **不用从下方的 Assets 里挑文件，也不用自己改配置。** 把下面这段话复制给能操作终端的 AI 助手，让它帮你选对版本、下载并校验。
+
+            ```text
+            请按这份手册，为我常用的 AI 工具安装并配置 TokZip：
+            https://raw.githubusercontent.com/${{ github.repository }}/${{ steps.meta.outputs.tag }}/AI_DEPLOY.md
+            只问必要信息，说明改动并等我同意后再执行。帮我验证加速效果，告诉我怎么恢复原设置。
+            如果是 Windows，请在桌面创建能双击打开的监控台快捷方式。
+            ```
+
+            配好后，**Windows 用户双击桌面上的 TokZip 监控台即可**，不用每次再找 AI。命令行、macOS 或 Linux 用户请按 AI 提供的方式启动。
+
+            需要你信任的中继服务器，它能接触还原后的请求和认证信息。[了解工作原理与使用说明](https://github.com/${{ github.repository }}/blob/${{ steps.meta.outputs.tag }}/README.md) · [English](https://github.com/${{ github.repository }}/blob/${{ steps.meta.outputs.tag }}/README_EN.md)
+
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

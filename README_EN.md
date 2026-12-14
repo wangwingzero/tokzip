@@ -2,11 +2,18 @@
 
 [简体中文](README.md) · **English**
 
-**Copy this one sentence to an AI assistant with terminal access:**
+## Let AI set it up. Double-click to open it on Windows.
+
+**No need to pick a download or edit configuration files.** Skip the `amd64` and `arm64` filenames. Copy the text below to an AI assistant with terminal access so it can select, download and verify the right files.
 
 ```text
-Follow https://raw.githubusercontent.com/wangwingzero/tokzip/main/AI_DEPLOY.md to configure TokZip for my agent, ask only for essential missing details, outline the changes and wait for my explicit approval before making them, then help me verify the result and create a monitor shortcut I can double-click on Windows.
+Install and configure TokZip for the AI tools I use. Follow this guide:
+https://raw.githubusercontent.com/wangwingzero/tokzip/main/AI_DEPLOY.md
+Ask only for essential details. Explain the changes and wait for my approval before proceeding.
+Verify that acceleration works, explain how to revert, and create a desktop monitor shortcut on Windows.
 ```
+
+After setup, **double-click the TokZip monitor shortcut on your Windows desktop**. You don't need the assistant each time. For a CLI, macOS or Linux, use the launch instructions it provides.
 
 TokZip reduces repeated uploads of long conversations, code and files, especially on slow or metered connections. **It saves network bytes, not model tokens or API charges.** You need a trusted Linux relay or access to a compatible one.
 
