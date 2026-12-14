@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0); defaults to current ref name'
+        description: 'Existing v* tag (e.g. v1.0.0); blank uses the selected tag or builds a branch without publishing'
         required: false
         type: string
 
@@ -20,25 +20,62 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Resolve release ref
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [[ -z "$tag" && "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ -z "$tag" ]]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "tag=dev-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || ! git check-ref-format "refs/tags/$tag"; then
+            echo 'Expected a valid v* release tag.' >&2
+            exit 1
+          fi
+          echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout selected ref
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Verify selected commit
+        id: source
+        shell: bash
+        env:
+          SOURCE_REF: ${{ steps.meta.outputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_REF" == refs/tags/* ]]; then
+            git show-ref --verify --quiet "$SOURCE_REF"
+          fi
+          commit=$(git rev-parse --verify "${SOURCE_REF}^{commit}")
+          if [[ "$commit" != "$(git rev-parse HEAD)" ]]; then
+            echo 'Checkout does not match the selected commit.' >&2
+            exit 1
+          fi
+          if [[ "$SOURCE_REF" == "$GITHUB_REF" && "$commit" != "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" ]]; then
+            echo 'Release tag no longer matches the triggering commit.' >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: '1.26'
           cache: true
-
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Run go vet and tests
         shell: bash
@@ -96,13 +133,28 @@ jobs:
             dist/tokzip-*
             dist/SHA256SUMS.txt
 
+      - name: Recheck remote tag before publication
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          SOURCE_REF: ${{ steps.meta.outputs.ref }}
+          BUILT_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$SOURCE_REF"
+          if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$BUILT_COMMIT" ]]; then
+            echo 'Release tag changed during the build.' >&2
+            exit 1
+          fi
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        if: steps.meta.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ steps.source.outputs.commit }}
           generate_release_notes: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           files: |
             dist/tokzip-*
             dist/SHA256SUMS.txt

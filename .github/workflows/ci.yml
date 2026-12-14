@@ -15,15 +15,21 @@ concurrency:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        go: ['1.26']
         os:
           - ubuntu-latest
           - windows-latest
           - macos-latest
+        include:
+          - os: ubuntu-latest
+            go: '1.24'
+    env:
+      GOTOOLCHAIN: local
 
     steps:
       - name: Checkout repository
@@ -32,7 +38,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: ${{ matrix.go }}
           cache: true
 
       - name: Run go vet
@@ -40,3 +46,17 @@ jobs:
 
       - name: Run unit tests with race detector
         run: go test -race ./...
+
+      - name: Verify benchmark and installer
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.26'
+        run: |
+          python3 -B scripts/test_bench.py
+          python3 -B scripts/bench.py --json
+          python3 -B scripts/test_install_server.py
+
+      - name: Verify monitor with offline fixtures
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          ./scripts/test_monitor.ps1
+          ./scripts/test_shortcut.ps1

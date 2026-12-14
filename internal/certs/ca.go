@@ -21,6 +21,8 @@ import (
 
 const CAName = "TokZip Local WAN Accelerator CA"
 
+var caFilesMu sync.RWMutex
+
 var DefaultAllowedDomains = []string{
 	"daily-cloudcode-pa.googleapis.com",
 	"cloudcode-pa.googleapis.com",
@@ -204,8 +206,6 @@ func GenerateAndSaveCA(dir string, domains []string, criticalNameConstraints boo
 		return nil, "", err
 	}
 
-	cerPath := filepath.Join(dir, "ca.cer")
-	keyPath := filepath.Join(dir, "ca.key")
 	cerPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyDER, err := x509.MarshalECPrivateKey(priv)
 	if err != nil {
@@ -213,10 +213,7 @@ func GenerateAndSaveCA(dir string, domains []string, criticalNameConstraints boo
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
-	if err := os.WriteFile(cerPath, cerPEM, 0o644); err != nil {
-		return nil, "", err
-	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := saveCAPair(dir, cerPEM, keyPEM); err != nil {
 		return nil, "", err
 	}
 	return &CA{
@@ -225,10 +222,78 @@ func GenerateAndSaveCA(dir string, domains []string, criticalNameConstraints boo
 		certDER: der,
 		allowed: NewDomainAllowlist(normDomains),
 		cache:   make(map[string]*tls.Certificate),
-	}, cerPath, nil
+	}, filepath.Join(dir, "ca.cer"), nil
+}
+
+func saveCAPair(dir string, cerPEM, keyPEM []byte) error {
+	caFilesMu.Lock()
+	defer caFilesMu.Unlock()
+	stage := filepath.Join(dir, ".ca-update")
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		return fmt.Errorf("cannot start CA update: %w", err)
+	}
+	defer os.Remove(stage)
+	stagedCert := filepath.Join(stage, "ca.cer")
+	stagedKey := filepath.Join(stage, "ca.key")
+	defer os.Remove(stagedCert)
+	defer os.Remove(stagedKey)
+	if err := os.WriteFile(stagedCert, cerPEM, 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(stagedKey, keyPEM, 0o600); err != nil {
+		return err
+	}
+
+	cerPath := filepath.Join(dir, "ca.cer")
+	keyPath := filepath.Join(dir, "ca.key")
+	hadCert := false
+	for _, path := range []string{cerPath, keyPath} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("cannot replace %s: not a regular file", path)
+		}
+		if path == cerPath {
+			hadCert = true
+		}
+	}
+	backup := filepath.Join(stage, "previous.cer")
+	if hadCert {
+		if err := os.Rename(cerPath, backup); err != nil {
+			return err
+		}
+	}
+	commitErr := os.Rename(stagedCert, cerPath)
+	installedCert := commitErr == nil
+	if installedCert {
+		commitErr = os.Rename(stagedKey, keyPath)
+	}
+	if commitErr == nil {
+		if hadCert {
+			_ = os.Remove(backup)
+		}
+		return nil
+	}
+	var rollbackErr error
+	if hadCert {
+		rollbackErr = os.Rename(backup, cerPath)
+	} else if installedCert {
+		rollbackErr = os.Remove(cerPath)
+	}
+	if rollbackErr != nil {
+		return fmt.Errorf("save CA: %w; rollback failed: %w", commitErr, rollbackErr)
+	}
+	return commitErr
 }
 
 func LoadCA(dir string) (*CA, error) {
+	caFilesMu.RLock()
+	defer caFilesMu.RUnlock()
 	cerPath := filepath.Join(dir, "ca.cer")
 	keyPath := filepath.Join(dir, "ca.key")
 	cerPEM, err := os.ReadFile(cerPath)
@@ -240,20 +305,26 @@ func LoadCA(dir string) (*CA, error) {
 		return nil, err
 	}
 	block, _ := pem.Decode(cerPEM)
-	if block == nil {
-		return nil, fmt.Errorf("invalid CA cert PEM")
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("invalid CA certificate PEM in %s", cerPath)
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse CA certificate %s: %w", cerPath, err)
+	}
+	if !cert.IsCA || (cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0) {
+		return nil, fmt.Errorf("%s is not a signing CA certificate", cerPath)
 	}
 	kblock, _ := pem.Decode(keyPEM)
-	if kblock == nil {
-		return nil, fmt.Errorf("invalid CA key PEM")
+	if kblock == nil || kblock.Type != "EC PRIVATE KEY" {
+		return nil, fmt.Errorf("invalid CA private key PEM in %s", keyPath)
 	}
 	priv, err := x509.ParseECPrivateKey(kblock.Bytes)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse CA private key %s: %w", keyPath, err)
+	}
+	if !priv.PublicKey.Equal(cert.PublicKey) {
+		return nil, fmt.Errorf("CA certificate %s does not match private key %s", cerPath, keyPath)
 	}
 	return &CA{
 		cert:    cert,

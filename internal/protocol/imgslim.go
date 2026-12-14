@@ -21,6 +21,8 @@ const (
 	BlobMarkerHead = "__AGY_BLOB_SHA256__:"
 )
 
+var canonicalInlineBase64 = base64.StdEncoding.Strict()
+
 type slimResult struct {
 	mime string
 	raw  []byte
@@ -146,22 +148,20 @@ func ExtractAndSlimInlineImages(jsonBytes []byte, slimImages bool, cache *SlimCa
 	return out.Bytes(), blobs, slimmed, nil
 }
 
-func findNextInlineObject(b []byte, from int) int {
-	pos1 := bytes.Index(b[from:], []byte(`"inlineData"`))
-	pos2 := bytes.Index(b[from:], []byte(`"inline_data"`))
-	switch {
-	case pos1 >= 0 && pos2 >= 0:
-		if pos1 < pos2 {
-			return from + pos1
+func findNextInlineObject(body []byte, from int) int {
+	const prefix = `"inline`
+	for from < len(body) {
+		next := bytes.Index(body[from:], []byte(prefix))
+		if next < 0 {
+			return -1
 		}
-		return from + pos2
-	case pos1 >= 0:
-		return from + pos1
-	case pos2 >= 0:
-		return from + pos2
-	default:
-		return -1
+		start := from + next
+		from = start + len(prefix)
+		if bytes.HasPrefix(body[from:], []byte(`Data"`)) || bytes.HasPrefix(body[from:], []byte(`_data"`)) {
+			return start
+		}
 	}
+	return -1
 }
 
 func findObjectStart(b []byte, keyIdx int) int {
@@ -219,24 +219,23 @@ func findObjectEnd(b []byte, openBrace int) int {
 func transformInlineObj(obj []byte, slimImages bool, cache *SlimCache) ([]byte, BlobPart, bool, bool) {
 	mimeKey, mimeVal, mimeValStart, mimeValEnd := findStringField(obj, "mimeType", "mime_type")
 	dataKey, dataVal, dataValStart, dataValEnd := findStringField(obj, "data", "")
-	if mimeKey == "" || dataKey == "" || len(dataVal) < 256 {
+	if mimeKey == "" || dataKey == "" || len(dataVal) < 256 || len(dataVal)%4 != 0 {
 		return nil, BlobPart{}, false, false
 	}
 
-	raw, err := base64.StdEncoding.DecodeString(string(dataVal))
-	if err != nil {
-		raw, err = base64.RawStdEncoding.DecodeString(string(dataVal))
-		if err != nil || len(raw) == 0 {
-			return nil, BlobPart{}, false, false
-		}
+	raw := make([]byte, canonicalInlineBase64.DecodedLen(len(dataVal)))
+	decodedLen, err := canonicalInlineBase64.Decode(raw, dataVal)
+	if err != nil || canonicalInlineBase64.EncodedLen(decodedLen) != len(dataVal) {
+		return nil, BlobPart{}, false, false
 	}
+	raw = raw[:decodedLen]
 
 	newMime := string(mimeVal)
 	didSlim := false
 	isPNG := newMime == "image/png" && len(raw) > SlimPNGMin
 	isJPEG := (newMime == "image/jpeg" || newMime == "image/jpg") && len(raw) > SlimJPEGMin
 
-	if slimImages && (isPNG || isJPEG) {
+	if slimImages && (isPNG || isJPEG) && !jpegHasExif(raw) {
 		origHash := sha256.Sum256(raw)
 		if cache != nil {
 			if cached, ok := cache.get(origHash); ok {
@@ -389,6 +388,7 @@ func (b *ReconstructedBody) Bytes() []byte {
 }
 
 type bodySegmentReader struct {
+	mu       sync.Mutex
 	segments []bodySegment
 	idx      int
 	off      int
@@ -398,12 +398,18 @@ type bodySegmentReader struct {
 }
 
 func (r *bodySegmentReader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.segments = nil
 	r.b64Buf = nil
+	r.b64Start = 0
+	r.b64End = 0
 	return nil
 }
 
 func (r *bodySegmentReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	const rawBlobChunk = 12 * 1024 // divisible by 3 -> exact 16KB Base64 without mid-stream padding
 	total := 0
 	for len(p) > 0 {
@@ -605,6 +611,10 @@ func RestoreBlobs(jsonBytes []byte, lookup func([32]byte) ([]byte, bool)) ([]byt
 		return nil, missing, nil
 	}
 	return body.Bytes(), nil, nil
+}
+
+func jpegHasExif(raw []byte) bool {
+	return bytes.HasPrefix(raw, []byte("\xff\xd8")) && bytes.Contains(raw, []byte("Exif\x00\x00"))
 }
 
 func slimImageToJPEG(raw []byte, expectPNG bool) ([]byte, bool) {

@@ -1,6 +1,7 @@
 package netdetect
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,9 @@ const (
 	ModeMetered           Mode = "metered"
 	ModeBroadbandDedup    Mode = "broadband-dedup"
 	ModeBypass            Mode = "bypass"
+	defaultRTO                 = 1000
+	unknownCost                = "Unknown"
+	probeTimeout               = 1500 * time.Millisecond
 )
 
 type Status struct {
@@ -32,9 +36,13 @@ type Status struct {
 
 type Detector struct {
 	overridePath string
+	netsh        netshCommand
 	mu           sync.RWMutex
+	generation   uint64
 	status       Status
 }
+
+type netshCommand func(context.Context, ...string) ([]byte, error)
 
 func DefaultOverridePath() string {
 	la := os.Getenv("LOCALAPPDATA")
@@ -52,9 +60,12 @@ func NewDetector(overridePath string) *Detector {
 	if overridePath == "" {
 		overridePath = DefaultOverridePath()
 	}
-	d := &Detector{overridePath: overridePath}
-	d.Refresh()
-	return d
+	detector := &Detector{overridePath: overridePath}
+	if runtime.GOOS == "windows" {
+		detector.netsh = runNetsh
+	}
+	detector.Refresh()
+	return detector
 }
 
 func (d *Detector) Start(stop <-chan struct{}) {
@@ -78,127 +89,139 @@ func (d *Detector) Status() Status {
 	return d.status
 }
 
-func (d *Detector) SetOverride(val string) error {
-	val = strings.ToLower(strings.TrimSpace(val))
-	switch val {
-	case "", "auto", "satellite", "satellite-lossless", "metered", "broadband-dedup", "bypass":
+func normalizeOverride(value string) (string, bool) {
+	value = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(value, "\ufeff")))
+	switch value {
+	case "", "auto":
+		return "auto", true
+	case "satellite", "satellite-lossless", "metered", "broadband-dedup", "bypass":
+		return value, true
 	default:
-		return os.ErrInvalid
+		return "auto", false
 	}
-	if err := os.MkdirAll(filepath.Dir(d.overridePath), 0o755); err != nil {
-		return err
-	}
-	if val == "" || val == "auto" {
-		if err := os.WriteFile(d.overridePath, []byte("auto\n"), 0o644); err != nil {
-			return err
-		}
-	} else {
-		if err := os.WriteFile(d.overridePath, []byte(val+"\n"), 0o644); err != nil {
-			return err
-		}
-	}
-	d.Refresh()
-	return nil
 }
 
-func (d *Detector) Refresh() {
-	ov := "auto"
-	if b, err := os.ReadFile(d.overridePath); err == nil {
-		s := strings.ToLower(strings.TrimSpace(string(b)))
-		if s != "" {
-			ov = s
-		}
+func (detector *Detector) SetOverride(value string) error {
+	override, valid := normalizeOverride(value)
+	if !valid {
+		return os.ErrInvalid
 	}
-
-	rto, cost := probeWindowsNetState()
-	eff := ModeBypass
-	switch ov {
-	case "satellite":
-		eff = ModeSatellite
-	case "satellite-lossless":
-		eff = ModeSatelliteLossless
-	case "metered":
-		eff = ModeMetered
-	case "broadband-dedup":
-		eff = ModeBroadbandDedup
-	case "bypass":
-		eff = ModeBypass
-	default:
-		ov = "auto"
-		if rto >= 1500 {
-			eff = ModeSatellite
-		} else if strings.EqualFold(cost, "Fixed") {
-			eff = ModeMetered
-		} else {
-			eff = ModeBypass
-		}
+	if err := os.MkdirAll(filepath.Dir(detector.overridePath), 0o755); err != nil {
+		return err
 	}
+	return detector.update(override)
+}
 
-	d.mu.Lock()
-	d.status = Status{
-		EffectiveMode: eff,
-		Override:      ov,
+func (detector *Detector) Refresh() {
+	_ = detector.update("")
+}
+
+func (detector *Detector) update(override string) error {
+	detector.mu.Lock()
+	if override == "" {
+		data, err := os.ReadFile(detector.overridePath)
+		if err != nil && !os.IsNotExist(err) && detector.status.Override != "" {
+			detector.mu.Unlock()
+			return err
+		}
+		override, _ = normalizeOverride(string(data))
+	} else if err := os.WriteFile(detector.overridePath, []byte(override+"\n"), 0o644); err != nil {
+		detector.mu.Unlock()
+		return err
+	}
+	detector.generation++
+	rto, cost := detector.status.InitialRTO, detector.status.WlanCost
+	effective := Mode(override)
+	if override == "auto" {
+		generation := detector.generation
+		detector.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+		rto, cost = probeWindowsNetState(ctx, detector.netsh)
+		cancel()
+		detector.mu.Lock()
+		if detector.generation != generation {
+			detector.mu.Unlock()
+			return nil
+		}
+		switch {
+		case rto >= 1500:
+			effective = ModeSatellite
+		case cost == "Fixed":
+			effective = ModeMetered
+		default:
+			effective = ModeBypass
+		}
+	} else if cost == "" {
+		rto, cost = defaultRTO, unknownCost
+	}
+	detector.status = Status{
+		EffectiveMode: effective,
+		Override:      override,
 		InitialRTO:    rto,
 		WlanCost:      cost,
 		UpdatedAt:     time.Now().Format(time.RFC3339),
 	}
-	d.mu.Unlock()
+	detector.mu.Unlock()
+	return nil
 }
 
 var (
-	rtoRe  = regexp.MustCompile(`(?i)(?:Initial\s*RTO|RTO)\s*[:：]\s*(\d+)`)
-	costRe = regexp.MustCompile(`(?i)(?:Cost|费用|计费)\s*[:：]\s*(\S+)`)
+	rtoRe     = regexp.MustCompile(`(?i)(?:Initial\s*RTO|RTO)\s*[:：]\s*(\d+)`)
+	profileRe = regexp.MustCompile(`(?im)^[ \t]*(?:Profile|配置文件)[ \t]*[:：][ \t]*([^\r\n]+)`)
+	ssidRe    = regexp.MustCompile(`(?im)^[ \t]*SSID[ \t]*[:：][ \t]*([^\r\n]+)`)
+	costRe    = regexp.MustCompile(`(?im)^[ \t]*(?:Cost|成本|费用|计费)[ \t]*[:：][ \t]*(\S+)`)
 )
 
-func runHidden(name string, args ...string) ([]byte, error) {
-	cmd := exec.Command(name, args...)
+func runNetsh(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "netsh", args...)
+	cmd.WaitDelay = 200 * time.Millisecond
 	hideCmdWindow(cmd)
 	return cmd.CombinedOutput()
 }
 
-func probeWindowsNetState() (rto int, cost string) {
-	rto = 1000
-	cost = "Unknown"
-	if runtime.GOOS != "windows" {
+func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cost string) {
+	rto, cost = defaultRTO, unknownCost
+	if netsh == nil {
 		return rto, cost
 	}
 
-	if out, err := runHidden("netsh", "int", "tcp", "show", "global"); err == nil {
-		if m := rtoRe.FindSubmatch(out); len(m) == 2 {
-			if v, err := strconv.Atoi(string(m[1])); err == nil {
-				rto = v
+	if out, err := netsh(ctx, "int", "tcp", "show", "global"); err == nil {
+		if match := rtoRe.FindSubmatch(out); len(match) == 2 {
+			if parsed, err := strconv.Atoi(string(match[1])); err == nil {
+				rto = parsed
 			}
 		}
 	}
 
-	if out, err := runHidden("netsh", "wlan", "show", "interfaces"); err == nil {
-		lines := strings.Split(string(out), "\n")
-		var ssid string
-		for _, ln := range lines {
-			low := strings.ToLower(ln)
-			if strings.Contains(low, "ssid") && !strings.Contains(low, "bssid") {
-				if idx := strings.Index(ln, ":"); idx >= 0 {
-					ssid = strings.TrimSpace(ln[idx+1:])
-					break
-				}
-			}
-		}
-		if ssid != "" {
-			if pout, err := runHidden("netsh", "wlan", "show", "profile", "name="+ssid); err == nil {
-				for _, pln := range strings.Split(string(pout), "\n") {
-					if m := costRe.FindStringSubmatch(pln); len(m) == 2 {
-						c := strings.TrimSpace(m[1])
-						if strings.Contains(strings.ToLower(c), "fixed") || strings.Contains(c, "固定") {
-							cost = "Fixed"
-						} else if strings.Contains(strings.ToLower(c), "unrestricted") || strings.Contains(c, "无限制") {
-							cost = "Unrestricted"
-						} else {
-							cost = c
-						}
-						break
-					}
-				}
-			}
+	if ctx.Err() != nil {
+		return rto, cost
+	}
+	interfaces, err := netsh(ctx, "wlan", "show", "interfaces")
+	if err != nil || ctx.Err() != nil {
+		return rto, cost
+	}
+	profile := profileRe.FindSubmatch(interfaces)
+	if len(profile) != 2 {
+		profile = ssidRe.FindSubmatch(interfaces)
+	}
+	if len(profile) != 2 {
+		return rto, cost
+	}
+	name := strings.TrimSpace(string(profile[1]))
+	if name == "" {
+		return rto, cost
+	}
+	output, err := netsh(ctx, "wlan", "show", "profile", "name="+name)
+	if err != nil {
+		return rto, cost
+	}
+	if match := costRe.FindSubmatch(output); len(match) == 2 {
+		cost = string(match[1])
+		switch strings.ToLower(cost) {
+		case "fixed", "固定":
+			cost = "Fixed"
+		case "unrestricted", "无限制":
+			cost = "Unrestricted"
 		}
 	}
 	return rto, cost

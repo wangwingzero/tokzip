@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -20,7 +21,17 @@ const (
 	FrameVersion   = 2
 	CodecFlate     = 1
 	MinDeltaPrefix = 4
+	MaxWireBytes   = 64 << 20
+	MaxInnerBytes  = 128 << 20
+	maxMetaBytes   = 16 << 20
+	maxChunkBytes  = 64 << 20
+	maxBlobCount   = 100_000
+	maxRecipeCount = 1_000_000
+	maxNewChunks   = 1_000_000
+	chunkHeaderLen = sha256.Size + 4
 )
+
+var ErrFrameTooLarge = errors.New("frame exceeds size limit")
 
 type RelayMeta struct {
 	Method  string              `json:"method"`
@@ -66,6 +77,19 @@ func ComputeRecipeID(hashes [][32]byte) [32]byte {
 }
 
 func PreparePayload(meta RelayMeta, rawBody []byte, slimImages bool, slimCache *SlimCache) (*PreparedPayload, error) {
+	if bytes.Contains(rawBody, []byte(BlobMarkerHead)) {
+		return nil, errors.New("request contains a reserved blob marker")
+	}
+	for name, values := range meta.Headers {
+		if !utf8.ValidString(name) {
+			return nil, errors.New("non-UTF-8 header name")
+		}
+		for _, value := range values {
+			if !utf8.ValidString(value) {
+				return nil, errors.New("non-UTF-8 header value")
+			}
+		}
+	}
 	allChunks := make(map[[32]byte][]byte)
 
 	hdrJSON, err := json.Marshal(meta.Headers)
@@ -127,9 +151,15 @@ func EncodeFrame(p *PreparedPayload, remoteKnown *KnownSet, forcedMissing [][32]
 }
 
 func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, EncodedStats, error) {
+	if len(p.BlobHashes) > maxBlobCount || len(p.TextRecipe) > maxRecipeCount || len(opts.ForcedMissing) > maxNewChunks {
+		return nil, nil, EncodedStats{}, ErrFrameTooLarge
+	}
 	metaJSON, err := json.Marshal(p.Meta)
 	if err != nil {
 		return nil, nil, EncodedStats{}, err
+	}
+	if len(metaJSON) > maxMetaBytes {
+		return nil, nil, EncodedStats{}, ErrFrameTooLarge
 	}
 
 	var forceSet map[[32]byte]struct{}
@@ -198,6 +228,9 @@ func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, 
 			deltaFlag = 2
 		}
 	}
+	if srcStart > maxRecipeCount-matchLen || len(sentHashes) > maxNewChunks {
+		return nil, nil, EncodedStats{}, ErrFrameTooLarge
+	}
 
 	var headHashes, tailHashes [][32]byte
 	if deltaFlag == 2 {
@@ -246,11 +279,13 @@ func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, 
 	}
 
 	writeU32(&inner, uint32(len(sentHashes)))
-	for _, h := range sentHashes {
-		data := p.AllChunks[h]
-		inner.Write(h[:])
-		writeU32(&inner, uint32(len(data)))
-		inner.Write(data)
+	innerSize := int64(inner.Len()) + int64(len(sentHashes))*chunkHeaderLen
+	for _, hash := range sentHashes {
+		dataSize := len(p.AllChunks[hash])
+		innerSize += int64(dataSize)
+		if dataSize > maxChunkBytes || innerSize > MaxInnerBytes {
+			return nil, nil, EncodedStats{}, ErrFrameTooLarge
+		}
 	}
 
 	var frame bytes.Buffer
@@ -258,12 +293,25 @@ func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, 
 	frame.WriteByte(FrameVersion)
 	frame.WriteByte(CodecFlate)
 
-	fw, err := flate.NewWriter(&frame, 6)
+	output := &wireWriter{dst: &frame, remaining: MaxWireBytes - frame.Len()}
+	fw, err := flate.NewWriter(output, 6)
 	if err != nil {
 		return nil, nil, EncodedStats{}, err
 	}
 	if _, err := fw.Write(inner.Bytes()); err != nil {
 		return nil, nil, EncodedStats{}, err
+	}
+	var chunkHeader [chunkHeaderLen]byte
+	for _, hash := range sentHashes {
+		data := p.AllChunks[hash]
+		copy(chunkHeader[:], hash[:])
+		binary.BigEndian.PutUint32(chunkHeader[sha256.Size:], uint32(len(data)))
+		if _, err := fw.Write(chunkHeader[:]); err != nil {
+			return nil, nil, EncodedStats{}, err
+		}
+		if _, err := fw.Write(data); err != nil {
+			return nil, nil, EncodedStats{}, err
+		}
 	}
 	if err := fw.Close(); err != nil {
 		return nil, nil, EncodedStats{}, err
@@ -279,6 +327,20 @@ func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, 
 		HeaderDedupHit: hdrDedupHit,
 	}
 	return frame.Bytes(), sentHashes, stats, nil
+}
+
+type wireWriter struct {
+	dst       io.Writer
+	remaining int
+}
+
+func (writer *wireWriter) Write(data []byte) (int, error) {
+	if len(data) > writer.remaining {
+		return 0, ErrFrameTooLarge
+	}
+	written, err := writer.dst.Write(data)
+	writer.remaining -= written
+	return written, err
 }
 
 // DecodeAndReconstruct parses both v1 and v2 AGYW frames, caches chunks & recipes in RAM,
@@ -311,6 +373,10 @@ func (c *streamCountingReader) Read(p []byte) (int, error) {
 // buffering the compressed frame or uncompressed inner payload in RAM, and returns a
 // zero-copy ReconstructedBody ready for streaming upstream upload.
 func DecodeStreamV2(raw io.Reader, cache *ChunkCache, recipes *RecipeCache) (RelayMeta, *ReconstructedBody, MissingResp, int64, error) {
+	return DecodeStreamV2Limited(raw, cache, recipes, MaxInnerBytes)
+}
+
+func DecodeStreamV2Limited(raw io.Reader, cache *ChunkCache, recipes *RecipeCache, maxInnerBytes int64) (RelayMeta, *ReconstructedBody, MissingResp, int64, error) {
 	cr := &streamCountingReader{r: raw}
 	var hdr [6]byte
 	if _, err := io.ReadFull(cr, hdr[:]); err != nil {
@@ -336,18 +402,16 @@ func DecodeStreamV2(raw io.Reader, cache *ChunkCache, recipes *RecipeCache) (Rel
 		_ = fr.Close()
 		_, _ = io.Copy(io.Discard, io.LimitReader(cr, 64*1024))
 	}()
-	r := bufio.NewReaderSize(io.LimitReader(fr, 128*1024*1024), 32*1024)
-
-	metaLen, err := readU32(r)
-	if err != nil || metaLen > 16*1024*1024 {
-		if err != nil {
-			return RelayMeta{}, nil, MissingResp{}, cr.n, fmt.Errorf("flate decode: %w", err)
-		}
-		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid metaLen")
+	if maxInnerBytes <= 0 || maxInnerBytes > MaxInnerBytes {
+		maxInnerBytes = MaxInnerBytes
 	}
-	metaBuf := make([]byte, metaLen)
-	if _, err := io.ReadFull(r, metaBuf); err != nil {
-		return RelayMeta{}, nil, MissingResp{}, cr.n, err
+	reader := frameReader{
+		source:    bufio.NewReaderSize(io.LimitReader(fr, maxInnerBytes+1), 32*1024),
+		remaining: maxInnerBytes,
+	}
+	metaBuf, err := reader.readBytes(maxMetaBytes, 0)
+	if err != nil {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, fmt.Errorf("flate decode: %w", err)
 	}
 	var meta RelayMeta
 	if err := json.Unmarshal(metaBuf, &meta); err != nil {
@@ -358,21 +422,15 @@ func DecodeStreamV2(raw io.Reader, cache *ChunkCache, recipes *RecipeCache) (Rel
 	var hasHdrHash bool
 	var hdrHash [32]byte
 	if ver == FrameVersion {
-		if _, err := io.ReadFull(r, hdrHash[:]); err != nil {
+		if err := reader.readInto(hdrHash[:]); err != nil {
 			return RelayMeta{}, nil, MissingResp{}, cr.n, err
 		}
 		hasHdrHash = true
 	}
 
-	blobCount, err := readU32(r)
-	if err != nil || blobCount > 100000 {
-		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid blobCount")
-	}
-	blobHashes := make([][32]byte, blobCount)
-	for i := uint32(0); i < blobCount; i++ {
-		if _, err := io.ReadFull(r, blobHashes[i][:]); err != nil {
-			return RelayMeta{}, nil, MissingResp{}, cr.n, err
-		}
+	blobHashes, err := reader.readHashes(maxBlobCount)
+	if err != nil {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, err
 	}
 
 	var deltaFlag byte
@@ -380,60 +438,49 @@ func DecodeStreamV2(raw io.Reader, cache *ChunkCache, recipes *RecipeCache) (Rel
 	var prefixLen uint32
 	var srcStart, matchLen uint32
 	var headHashes, tailHashes [][32]byte
+	recipeLimit := uint32(min(maxInnerBytes/sha256.Size, maxRecipeCount))
 
 	if ver == FrameVersion {
-		deltaFlag, err = r.ReadByte()
-		if err != nil {
+		var flag [1]byte
+		if err := reader.readInto(flag[:]); err != nil {
 			return RelayMeta{}, nil, MissingResp{}, cr.n, err
+		}
+		deltaFlag = flag[0]
+		if deltaFlag == 1 || deltaFlag == 2 {
+			if err := reader.readInto(baseRecipeID[:]); err != nil {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, err
+			}
 		}
 		switch deltaFlag {
 		case 1:
-			if _, err := io.ReadFull(r, baseRecipeID[:]); err != nil {
+			prefixLen, err = reader.readCount(recipeLimit, 0)
+			if err != nil {
 				return RelayMeta{}, nil, MissingResp{}, cr.n, err
-			}
-			prefixLen, err = readU32(r)
-			if err != nil || prefixLen > 1000000 {
-				return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid prefixLen")
 			}
 		case 2:
-			if _, err := io.ReadFull(r, baseRecipeID[:]); err != nil {
+			srcStart, err = reader.readCount(maxRecipeCount, 0)
+			if err != nil {
 				return RelayMeta{}, nil, MissingResp{}, cr.n, err
 			}
-			srcStart, err = readU32(r)
-			if err != nil || srcStart > 1000000 {
-				return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid srcStart")
+			matchLen, err = reader.readCount(min(recipeLimit, maxRecipeCount-srcStart), 0)
+			if err != nil {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, err
 			}
-			matchLen, err = readU32(r)
-			if err != nil || matchLen > 1000000 {
-				return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid matchLen")
-			}
-			headCount, herr := readU32(r)
-			if herr != nil || headCount > 1000000 {
-				return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid headCount")
-			}
-			headHashes = make([][32]byte, headCount)
-			for i := uint32(0); i < headCount; i++ {
-				if _, err := io.ReadFull(r, headHashes[i][:]); err != nil {
-					return RelayMeta{}, nil, MissingResp{}, cr.n, err
-				}
+			headHashes, err = reader.readHashes(recipeLimit - matchLen)
+			if err != nil {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, err
 			}
 		}
 	}
 
-	tailCount, err := readU32(r)
-	if err != nil || tailCount > 1000000 {
-		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid tailCount")
-	}
-	tailHashes = make([][32]byte, tailCount)
-	for i := uint32(0); i < tailCount; i++ {
-		if _, err := io.ReadFull(r, tailHashes[i][:]); err != nil {
-			return RelayMeta{}, nil, MissingResp{}, cr.n, err
-		}
+	tailHashes, err = reader.readHashes(recipeLimit - prefixLen - matchLen - uint32(len(headHashes)))
+	if err != nil {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, err
 	}
 
-	newCount, err := readU32(r)
-	if err != nil || newCount > 1000000 {
-		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid newCount")
+	newCount, err := reader.readCount(maxNewChunks, chunkHeaderLen)
+	if err != nil {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, err
 	}
 
 	mapHint := int(newCount)
@@ -443,15 +490,11 @@ func DecodeStreamV2(raw io.Reader, cache *ChunkCache, recipes *RecipeCache) (Rel
 	localChunks := make(map[[32]byte][]byte, mapHint)
 	for i := uint32(0); i < newCount; i++ {
 		var h [32]byte
-		if _, err := io.ReadFull(r, h[:]); err != nil {
+		if err := reader.readInto(h[:]); err != nil {
 			return RelayMeta{}, nil, MissingResp{}, cr.n, err
 		}
-		dlen, err := readU32(r)
-		if err != nil || dlen > 64*1024*1024 {
-			return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid chunk len")
-		}
-		data := make([]byte, dlen)
-		if _, err := io.ReadFull(r, data); err != nil {
+		data, err := reader.readBytes(maxChunkBytes, int64(newCount-i-1)*chunkHeaderLen)
+		if err != nil {
 			return RelayMeta{}, nil, MissingResp{}, cr.n, err
 		}
 		actual := sha256.Sum256(data)
@@ -462,6 +505,16 @@ func DecodeStreamV2(raw io.Reader, cache *ChunkCache, recipes *RecipeCache) (Rel
 			data = cache.PutOwned(h, data)
 		}
 		localChunks[h] = data
+	}
+	trailing, err := io.Copy(io.Discard, reader.source)
+	if trailing > reader.remaining {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, ErrFrameTooLarge
+	}
+	if err != nil {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, err
+	}
+	if trailing != 0 {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("trailing frame data")
 	}
 
 	lookup := func(h [32]byte) ([]byte, bool) {
@@ -591,10 +644,54 @@ func writeU32(w *bytes.Buffer, v uint32) {
 	w.Write(b[:])
 }
 
-func readU32(r io.Reader) (uint32, error) {
-	var b [4]byte
-	if _, err := io.ReadFull(r, b[:]); err != nil {
+type frameReader struct {
+	source    *bufio.Reader
+	remaining int64
+}
+
+func (reader *frameReader) readInto(data []byte) error {
+	if int64(len(data)) > reader.remaining {
+		return ErrFrameTooLarge
+	}
+	reader.remaining -= int64(len(data))
+	_, err := io.ReadFull(reader.source, data)
+	return err
+}
+
+func (reader *frameReader) readCount(limit uint32, itemSize int64) (uint32, error) {
+	var field [4]byte
+	if err := reader.readInto(field[:]); err != nil {
 		return 0, err
 	}
-	return binary.BigEndian.Uint32(b[:]), nil
+	count := binary.BigEndian.Uint32(field[:])
+	if count > limit || int64(count)*itemSize > reader.remaining {
+		return 0, ErrFrameTooLarge
+	}
+	return count, nil
+}
+
+func (reader *frameReader) readBytes(limit uint32, reserved int64) ([]byte, error) {
+	size, err := reader.readCount(limit, 1)
+	if err != nil {
+		return nil, err
+	}
+	if int64(size) > reader.remaining-reserved {
+		return nil, ErrFrameTooLarge
+	}
+	data := make([]byte, size)
+	return data, reader.readInto(data)
+}
+
+func (reader *frameReader) readHashes(limit uint32) ([][32]byte, error) {
+	count, err := reader.readCount(limit, sha256.Size)
+	if err != nil {
+		return nil, err
+	}
+	hashes := make([][32]byte, count)
+	for index := range hashes {
+		if err := reader.readInto(hashes[index][:]); err != nil {
+			return nil, err
+		}
+	}
+	return hashes, nil
 }

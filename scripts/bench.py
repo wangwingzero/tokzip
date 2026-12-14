@@ -30,21 +30,20 @@ TEST_PATTERN = (
 )
 
 RE_TURN1 = re.compile(
-    r"Turn 1 \(satellite v2\): raw=([0-9.]+) MB -> wire=([0-9.]+) MB "
-    r"\(saved ([0-9.]+)%, slimmed=(\d+)\)"
+    r"Turn 1 \(satellite v2\): raw=(\d+) B -> wire=(\d+) B \(slimmed=(\d+)\)"
 )
 RE_TURN2 = re.compile(
-    r"Turn 2 \(satellite v2\): raw=([0-9.]+) MB -> wire=([0-9.]+) KB "
-    r"\(saved ([0-9.]+)%, hit=(\d+), new=(\d+), delta=(true|false), hdrDedup=(true|false)\)"
+    r"Turn 2 \(satellite v2\): raw=(\d+) B -> wire=(\d+) B "
+    r"\(hit=(\d+), new=(\d+), delta=(true|false), hdrDedup=(true|false)\)"
 )
 RE_LOSSLESS = re.compile(
     r"Metered 100% lossless byte-for-byte verified \((\d+) bytes\)"
 )
 RE_JPEG = re.compile(
-    r"JPEG slimming: raw=([0-9.]+) KB -> wire=([0-9.]+) KB \(origJPG=([0-9.]+) KB\)"
+    r"JPEG slimming: raw=(\d+) B -> wire=(\d+) B \(origJPG=(\d+) B\)"
 )
 RE_SUBSLICE = re.compile(
-    r"Subslice delta \(changed prefix\): raw=([0-9.]+) MB -> wire=(\d+) B "
+    r"Subslice delta \(changed prefix\): raw=(\d+) B -> wire=(\d+) B "
     r"\(hit=(\d+) new=(\d+)\)"
 )
 
@@ -60,11 +59,7 @@ class BenchRow:
 
 
 def fmt_bytes(num_bytes: int) -> str:
-    if num_bytes < 1024:
-        return f"{num_bytes} B"
-    if num_bytes < 1024 * 1024:
-        return f"{num_bytes / 1024.0:.2f} KB"
-    return f"{num_bytes / (1024.0 * 1024.0):.2f} MB"
+    return f"{num_bytes} B"
 
 
 def fmt_amp(raw_b: int, wire_b: int) -> str:
@@ -89,7 +84,7 @@ def detect_go_version(repo_dir: Path) -> str:
             check=False,
         )
         return res.stdout.strip() or "unknown"
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return "unknown"
 
 
@@ -98,57 +93,47 @@ def parse_output(output: str) -> tuple[list[BenchRow], list[str], dict]:
     failures: list[str] = []
     meta: dict = {}
 
+    def add_row(scenario: str, raw_b: int, wire_b: int, notes: str) -> float:
+        if raw_b <= 0 or wire_b <= 0:
+            return 0.0
+        saved_pct = (raw_b - wire_b) * 100.0 / raw_b
+        rows.append(
+            BenchRow(
+                scenario=scenario,
+                raw_bytes=raw_b,
+                wire_bytes=wire_b,
+                saved_pct=round(saved_pct, 4),
+                amplification=round(raw_b / wire_b, 2),
+                notes=notes,
+            )
+        )
+        return saved_pct
+
     m1 = RE_TURN1.search(output)
     if not m1:
         failures.append("missing Turn 1 benchmark line")
     else:
-        raw_mb = float(m1.group(1))
-        wire_mb = float(m1.group(2))
-        saved_pct = float(m1.group(3))
-        slimmed = int(m1.group(4))
-        raw_b = int(round(raw_mb * 1048576))
-        wire_b = int(round(wire_mb * 1048576))
-        amp = raw_b / wire_b if wire_b > 0 else 0.0
-        rows.append(
-            BenchRow(
-                scenario="Turn 1 cold (satellite v2 + image slim)",
-                raw_bytes=raw_b,
-                wire_bytes=wire_b,
-                saved_pct=saved_pct,
-                amplification=round(amp, 2),
-                notes=f"slimmed={slimmed} imgs",
-            )
+        raw_b, wire_b, slimmed = map(int, m1.groups())
+        saved_pct = add_row(
+            "Turn 1 cold (satellite v2 + image slim)", raw_b, wire_b, f"slimmed={slimmed} imgs"
         )
         if saved_pct < 70.0 or slimmed < 1:
             failures.append(
-                f"Turn 1 invariant failed: saved={saved_pct}% slimmed={slimmed}"
+                f"Turn 1 invariant failed: raw={raw_b}B wire={wire_b}B saved={saved_pct}% slimmed={slimmed}"
             )
 
     m2 = RE_TURN2.search(output)
     if not m2:
         failures.append("missing Turn 2 benchmark line")
     else:
-        raw_mb = float(m2.group(1))
-        wire_kb = float(m2.group(2))
-        saved_pct = float(m2.group(3))
-        hit = int(m2.group(4))
-        new_c = int(m2.group(5))
-        delta = m2.group(6) == "true"
-        hdr_dedup = m2.group(7) == "true"
-        raw_b = int(round(raw_mb * 1048576))
-        wire_b = int(round(wire_kb * 1024))
-        amp = raw_b / wire_b if wire_b > 0 else 0.0
-        rows.append(
-            BenchRow(
-                scenario="Turn 2 warm (FastCDC + Recipe Delta + Header Dedup)",
-                raw_bytes=raw_b,
-                wire_bytes=wire_b,
-                saved_pct=saved_pct,
-                amplification=round(amp, 2),
-                notes=f"hit={hit}, new={new_c}, delta={delta}, hdrDedup={hdr_dedup}",
-            )
+        raw_b, wire_b, hit, new_c = map(int, m2.groups()[:4])
+        delta = m2.group(5) == "true"
+        hdr_dedup = m2.group(6) == "true"
+        saved_pct = add_row(
+            "Turn 2 warm (FastCDC + Recipe Delta + Header Dedup)", raw_b, wire_b,
+            f"hit={hit}, new={new_c}, delta={delta}, hdrDedup={hdr_dedup}",
         )
-        if not (delta and hdr_dedup and hit > 0 and saved_pct >= 99.0 and wire_b < 4096):
+        if not (delta and hdr_dedup and hit > 0 and saved_pct >= 99.0 and wire_b < 2048):
             failures.append(
                 "Turn 2 invariant failed: "
                 f"saved={saved_pct}% wire={wire_b}B hit={hit} delta={delta} hdrDedup={hdr_dedup}"
@@ -158,24 +143,12 @@ def parse_output(output: str) -> tuple[list[BenchRow], list[str], dict]:
     if not ms:
         failures.append("missing Subslice delta (changed prefix) benchmark line")
     else:
-        raw_mb = float(ms.group(1))
-        wire_b = int(ms.group(2))
-        hit = int(ms.group(3))
-        new_c = int(ms.group(4))
-        raw_b = int(round(raw_mb * 1048576))
-        saved_pct = ((raw_b - wire_b) * 100.0 / raw_b) if raw_b > 0 else 0.0
-        amp = raw_b / wire_b if wire_b > 0 else 0.0
-        rows.append(
-            BenchRow(
-                scenario="Turn 2 lossless (mutated chunk #0 prefix, FindBestRun)",
-                raw_bytes=raw_b,
-                wire_bytes=wire_b,
-                saved_pct=round(saved_pct, 4),
-                amplification=round(amp, 2),
-                notes=f"100% lossless, hit={hit}, new={new_c}",
-            )
+        raw_b, wire_b, hit, new_c = map(int, ms.groups())
+        saved_pct = add_row(
+            "Turn 2 lossless (mutated chunk #0 prefix, FindBestRun)", raw_b, wire_b,
+            f"100% lossless, hit={hit}, new={new_c}",
         )
-        if not (hit > 0 and saved_pct >= 99.0):
+        if not (hit > 0 and saved_pct >= 99.0 and wire_b <= 25 * 1024):
             failures.append(
                 f"Subslice delta invariant failed: saved={saved_pct:.2f}% hit={hit}"
             )
@@ -184,24 +157,11 @@ def parse_output(output: str) -> tuple[list[BenchRow], list[str], dict]:
     if not mj:
         failures.append("missing Oversized JPEG slimming benchmark line")
     else:
-        raw_kb = float(mj.group(1))
-        wire_kb = float(mj.group(2))
-        orig_jpg_kb = float(mj.group(3))
-        raw_b = int(round(raw_kb * 1024))
-        wire_b = int(round(wire_kb * 1024))
-        saved_pct = ((raw_b - wire_b) * 100.0 / raw_b) if raw_b > 0 else 0.0
-        amp = raw_b / wire_b if wire_b > 0 else 0.0
-        rows.append(
-            BenchRow(
-                scenario="Oversized JPEG slimming (>200 KB inline image)",
-                raw_bytes=raw_b,
-                wire_bytes=wire_b,
-                saved_pct=round(saved_pct, 2),
-                amplification=round(amp, 2),
-                notes=f"origJPG={orig_jpg_kb:.1f} KB",
-            )
+        raw_b, wire_b, orig_jpg_b = map(int, mj.groups())
+        saved_pct = add_row(
+            "Oversized JPEG slimming (inline image)", raw_b, wire_b, f"origJPG={fmt_bytes(orig_jpg_b)}"
         )
-        if saved_pct < 50.0:
+        if saved_pct <= 50.0 or orig_jpg_b <= 0:
             failures.append(f"JPEG slimming invariant failed: saved={saved_pct:.2f}%")
 
     ml = RE_LOSSLESS.search(output)
@@ -212,7 +172,10 @@ def parse_output(output: str) -> tuple[list[BenchRow], list[str], dict]:
         meta["lossless_verified_bytes"] = verified_bytes
         if verified_bytes <= 0:
             failures.append("lossless verified bytes must be > 0")
+        elif m1 and verified_bytes != int(m1.group(1)):
+            failures.append("lossless verified bytes differ from Turn 1 raw bytes")
 
+    meta["checks_passed"] = not failures
     return rows, failures, meta
 
 
@@ -228,14 +191,17 @@ def render_markdown(
     go_version: str,
     elapsed_sec: float,
 ) -> str:
+    check_status = "- Benchmark checks: **FAIL** (incomplete evidence or failed invariants)"
+    if meta.get("checks_passed"):
+        check_status = (
+            "- Byte-for-byte lossless check: **PASS** "
+            f"(`{fmt_bytes(meta['lossless_verified_bytes'])}` verified via `bytes.Equal`)"
+        )
     lines = [
         "### TokZip Protocol v2 Reproducible Benchmark",
         "",
         f"- Environment: `{platform.system()} {platform.machine()}` | `{go_version}` | elapsed `{elapsed_sec:.2f}s`",
-        (
-            "- Byte-for-byte lossless check: **PASS** "
-            f"(`{fmt_bytes(meta.get('lossless_verified_bytes', 0))}` verified via `bytes.Equal`)"
-        ),
+        check_status,
         "",
         "| Scenario | Raw Payload | Wire Sent | Saved | Amplification | Details |",
         "| --- | ---: | ---: | ---: | ---: | --- |",
@@ -274,7 +240,7 @@ def main() -> int:
     parser.add_argument(
         "--raw",
         action="store_true",
-        help="Also print raw `go test -v` output.",
+        help="Also print raw `go test -v` output (to stderr with --json).",
     )
     args = parser.parse_args()
 
@@ -302,19 +268,19 @@ def main() -> int:
     elapsed = time.monotonic() - t0
     combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
 
-    if args.raw:
-        print(combined)
-
     if res.returncode != 0:
         print("ERROR: `go test` failed:", file=sys.stderr)
         print(combined, file=sys.stderr)
         return 2
 
+    if args.raw:
+        print(combined, file=sys.stderr if args.as_json else sys.stdout)
+
     rows, failures, meta = parse_output(combined)
 
     if args.as_json:
         payload = {
-            "ok": len(failures) == 0,
+            "ok": meta["checks_passed"],
             "platform": f"{platform.system()} {platform.machine()}",
             "go_version": go_version,
             "elapsed_sec": round(elapsed, 3),

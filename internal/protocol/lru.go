@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"container/list"
+	"maps"
 	"sync"
 	"time"
 )
@@ -95,6 +96,10 @@ func (c *ChunkCache) Stats() (count int, curBytes int64) {
 	return c.ll.Len(), c.curBytes
 }
 
+func (cache *ChunkCache) Capacity() int64 {
+	return cache.maxBytes
+}
+
 func (c *ChunkCache) evict() {
 	for c.curBytes > c.maxBytes && c.ll.Len() > 0 {
 		c.removeElement(c.ll.Back())
@@ -115,62 +120,83 @@ func (c *ChunkCache) removeElement(el *list.Element) {
 type KnownSet struct {
 	mu    sync.Mutex
 	max   int
+	ttl   time.Duration
 	ll    *list.List
 	items map[[32]byte]*list.Element
 }
 
+type knownEntry struct {
+	key       [32]byte
+	expiresAt time.Time
+}
+
 func NewKnownSet(maxEntries int) *KnownSet {
+	return NewKnownSetWithTTL(maxEntries, 0)
+}
+
+func NewKnownSetWithTTL(maxEntries int, ttl time.Duration) *KnownSet {
 	return &KnownSet{
 		max:   maxEntries,
+		ttl:   ttl,
 		ll:    list.New(),
 		items: make(map[[32]byte]*list.Element),
 	}
 }
 
-func (k *KnownSet) Has(key [32]byte) bool {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	el, ok := k.items[key]
+func (known *KnownSet) Has(key [32]byte) bool {
+	known.mu.Lock()
+	defer known.mu.Unlock()
+	element, ok := known.items[key]
 	if !ok {
 		return false
 	}
-	k.ll.MoveToFront(el)
+	if known.ttl > 0 && !time.Now().Before(element.Value.(*knownEntry).expiresAt) {
+		known.remove(element)
+		return false
+	}
+	known.ll.MoveToFront(element)
 	return true
 }
 
-func (k *KnownSet) Mark(key [32]byte) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if el, ok := k.items[key]; ok {
-		k.ll.MoveToFront(el)
+func (known *KnownSet) Mark(key [32]byte) {
+	if known.max <= 0 {
 		return
 	}
-	el := k.ll.PushFront(key)
-	k.items[key] = el
-	for k.ll.Len() > k.max {
-		back := k.ll.Back()
-		if back == nil {
-			break
-		}
-		delete(k.items, back.Value.([32]byte))
-		k.ll.Remove(back)
+	known.mu.Lock()
+	defer known.mu.Unlock()
+	var expiresAt time.Time
+	if known.ttl > 0 {
+		expiresAt = time.Now().Add(known.ttl)
+	}
+	if element, ok := known.items[key]; ok {
+		element.Value.(*knownEntry).expiresAt = expiresAt
+		known.ll.MoveToFront(element)
+		return
+	}
+	known.items[key] = known.ll.PushFront(&knownEntry{key: key, expiresAt: expiresAt})
+	if known.ll.Len() > known.max {
+		known.remove(known.ll.Back())
 	}
 }
 
-func (k *KnownSet) ForgetAll() {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.ll.Init()
-	k.items = make(map[[32]byte]*list.Element)
+func (known *KnownSet) remove(element *list.Element) {
+	delete(known.items, element.Value.(*knownEntry).key)
+	known.ll.Remove(element)
 }
 
-func (k *KnownSet) Forget(keys [][32]byte) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+func (known *KnownSet) ForgetAll() {
+	known.mu.Lock()
+	defer known.mu.Unlock()
+	known.ll.Init()
+	known.items = make(map[[32]byte]*list.Element)
+}
+
+func (known *KnownSet) Forget(keys [][32]byte) {
+	known.mu.Lock()
+	defer known.mu.Unlock()
 	for _, key := range keys {
-		if el, ok := k.items[key]; ok {
-			delete(k.items, key)
-			k.ll.Remove(el)
+		if element, ok := known.items[key]; ok {
+			known.remove(element)
 		}
 	}
 }
@@ -204,37 +230,38 @@ func NewRecipeCache(maxEntries int, ttl time.Duration) *RecipeCache {
 	}
 }
 
-func (r *RecipeCache) Get(id [32]byte) ([][32]byte, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	el, ok := r.items[id]
+func (cache *RecipeCache) Get(id [32]byte) ([][32]byte, bool) {
+	cache.mu.Lock()
+	element, ok := cache.items[id]
 	if !ok {
+		cache.mu.Unlock()
 		return nil, false
 	}
-	nd := el.Value.(*recipeNode)
-	if r.ttl > 0 && time.Now().After(nd.expiresAt) {
-		delete(r.items, id)
-		r.ll.Remove(el)
+	node := element.Value.(*recipeNode)
+	if cache.ttl > 0 && !time.Now().Before(node.expiresAt) {
+		delete(cache.items, id)
+		cache.ll.Remove(element)
+		cache.mu.Unlock()
 		return nil, false
 	}
-	r.ll.MoveToFront(el)
-	cp := make([][32]byte, len(nd.entry.Hashes))
-	copy(cp, nd.entry.Hashes)
-	return cp, true
+	cache.ll.MoveToFront(element)
+	hashes := node.entry.Hashes
+	cache.mu.Unlock()
+	return append([][32]byte(nil), hashes...), true
 }
 
 func (r *RecipeCache) Put(id [32]byte, hashes [][32]byte) {
 	if len(hashes) == 0 || r.max <= 0 {
 		return
 	}
+	cp := make([][32]byte, len(hashes))
+	copy(cp, hashes)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	exp := time.Time{}
 	if r.ttl > 0 {
 		exp = time.Now().Add(r.ttl)
 	}
-	cp := make([][32]byte, len(hashes))
-	copy(cp, hashes)
 	if el, ok := r.items[id]; ok {
 		nd := el.Value.(*recipeNode)
 		nd.entry.Hashes = cp
@@ -257,93 +284,165 @@ func (r *RecipeCache) Put(id [32]byte, hashes [][32]byte) {
 	}
 }
 
+func (cache *RecipeCache) snapshot(minLen int) []RecipeEntry {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	entries := make([]RecipeEntry, 0, cache.ll.Len())
+	now := time.Now()
+	for element := cache.ll.Front(); element != nil; {
+		next := element.Next()
+		node := element.Value.(*recipeNode)
+		if cache.ttl > 0 && !now.Before(node.expiresAt) {
+			delete(cache.items, node.entry.ID)
+			cache.ll.Remove(element)
+		} else if len(node.entry.Hashes) >= minLen {
+			entries = append(entries, node.entry)
+		}
+		element = next
+	}
+	return entries
+}
+
+func sharedPrefix(left, right [][32]byte) int {
+	limit := min(len(left), len(right))
+	for index := range limit {
+		if left[index] != right[index] {
+			return index
+		}
+	}
+	return limit
+}
+
 // FindBestPrefix searches cached recipes for the longest shared prefix >= minPrefix with target.
-func (r *RecipeCache) FindBestPrefix(target [][32]byte, minPrefix int) (baseID [32]byte, prefixLen int) {
+func (cache *RecipeCache) FindBestPrefix(target [][32]byte, minPrefix int) (baseID [32]byte, prefixLen int) {
 	if len(target) < minPrefix {
 		return baseID, 0
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := time.Now()
-	for el := r.ll.Front(); el != nil; el = el.Next() {
-		nd := el.Value.(*recipeNode)
-		if r.ttl > 0 && now.After(nd.expiresAt) {
+	for _, entry := range cache.snapshot(minPrefix) {
+		if len(entry.Hashes) <= prefixLen {
 			continue
 		}
-		cand := nd.entry.Hashes
-		limit := len(target)
-		if len(cand) < limit {
-			limit = len(cand)
-		}
-		if limit <= prefixLen || limit < minPrefix {
-			continue
-		}
-		common := 0
-		for common < limit && cand[common] == target[common] {
-			common++
-		}
+		common := sharedPrefix(target, entry.Hashes)
 		if common >= minPrefix && common > prefixLen {
 			prefixLen = common
-			baseID = nd.entry.ID
+			baseID = entry.ID
+			if prefixLen == len(target) {
+				break
+			}
 		}
 	}
 	return baseID, prefixLen
 }
 
+type suffixState struct {
+	length   int
+	link     int
+	firstEnd int
+	key      [32]byte
+	next     int
+	branches map[[32]byte]int
+}
+
+func (state *suffixState) transition(hash [32]byte) int {
+	if state.key == hash {
+		return state.next
+	}
+	return state.branches[hash]
+}
+
+func (state *suffixState) setTransition(hash [32]byte, next int) {
+	if state.next == 0 || state.key == hash {
+		state.key, state.next = hash, next
+		return
+	}
+	if state.branches == nil {
+		state.branches = make(map[[32]byte]int)
+	}
+	state.branches[hash] = next
+}
+
+type suffixAutomaton []suffixState
+
+func indexRecipe(target [][32]byte) suffixAutomaton {
+	states := make(suffixAutomaton, 1, 2*len(target))
+	states[0].link = -1
+	last := 0
+	for end, hash := range target {
+		current := len(states)
+		states = append(states, suffixState{length: end + 1, firstEnd: end})
+		parent := last
+		for parent >= 0 && states[parent].transition(hash) == 0 {
+			states[parent].setTransition(hash, current)
+			parent = states[parent].link
+		}
+		if parent >= 0 {
+			next := states[parent].transition(hash)
+			if states[parent].length+1 == states[next].length {
+				states[current].link = next
+			} else {
+				clone := states[next]
+				clone.length = states[parent].length + 1
+				clone.branches = maps.Clone(clone.branches)
+				split := len(states)
+				states = append(states, clone)
+				for parent >= 0 && states[parent].transition(hash) == next {
+					states[parent].setTransition(hash, split)
+					parent = states[parent].link
+				}
+				states[next].link, states[current].link = split, split
+			}
+		}
+		last = current
+	}
+	return states
+}
+
+func (states suffixAutomaton) longestRun(source [][32]byte) (dstStart, srcStart, matchLen int) {
+	state, length := 0, 0
+	for end, hash := range source {
+		next := states[state].transition(hash)
+		for next == 0 && state != 0 {
+			state = states[state].link
+			length = states[state].length
+			next = states[state].transition(hash)
+		}
+		if next == 0 {
+			continue
+		}
+		state = next
+		length++
+		dst := states[state].firstEnd + 1 - length
+		if length > matchLen || (length == matchLen && dst < dstStart) {
+			dstStart, srcStart, matchLen = dst, end+1-length, length
+		}
+	}
+	return dstStart, srcStart, matchLen
+}
+
 // FindBestRun finds the longest contiguous subslice [srcStart : srcStart+matchLen] in any cached
 // recipe that matches target[dstStart : dstStart+matchLen], allowing differing prefix chunks (e.g., requestId).
-func (r *RecipeCache) FindBestRun(target [][32]byte, minLen int) (baseID [32]byte, dstStart, srcStart, matchLen int) {
+func (cache *RecipeCache) FindBestRun(target [][32]byte, minLen int) (baseID [32]byte, dstStart, srcStart, matchLen int) {
+	minLen = max(minLen, 1)
 	if len(target) < minLen {
 		return baseID, 0, 0, 0
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := time.Now()
-	for el := r.ll.Front(); el != nil; el = el.Next() {
-		nd := el.Value.(*recipeNode)
-		if r.ttl > 0 && now.After(nd.expiresAt) {
+	var index suffixAutomaton
+	for _, entry := range cache.snapshot(minLen) {
+		limit := min(len(entry.Hashes), len(target))
+		if limit <= matchLen {
 			continue
 		}
-		cand := nd.entry.Hashes
-		if len(cand) < minLen || len(cand) <= matchLen {
-			continue
+		dst, src, length := 0, 0, limit
+		if sharedPrefix(target, entry.Hashes) != limit {
+			if index == nil {
+				index = indexRecipe(target)
+			}
+			dst, src, length = index.longestRun(entry.Hashes)
 		}
-		idxMap := make(map[[32]byte][]int, len(cand))
-		for si, h := range cand {
-			idxMap[h] = append(idxMap[h], si)
-		}
-		for di := 0; di+minLen <= len(target); {
-			starts, ok := idxMap[target[di]]
-			if !ok {
-				di++
-				continue
-			}
-			bestHere := 0
-			bestSi := 0
-			for _, si := range starts {
-				// Only extend from start of a run to avoid O(N^2) work
-				if di > 0 && si > 0 && target[di-1] == cand[si-1] {
-					continue
-				}
-				k := 1
-				for di+k < len(target) && si+k < len(cand) && target[di+k] == cand[si+k] {
-					k++
-				}
-				if k > bestHere {
-					bestHere = k
-					bestSi = si
-				}
-			}
-			if bestHere >= minLen && bestHere > matchLen {
-				matchLen = bestHere
-				dstStart = di
-				srcStart = bestSi
-				baseID = nd.entry.ID
-			}
-			if bestHere > 1 {
-				di += bestHere
-			} else {
-				di++
+		if length >= minLen && length > matchLen {
+			baseID, dstStart, srcStart, matchLen = entry.ID, dst, src, length
+			if matchLen == len(target) {
+				break
 			}
 		}
 	}

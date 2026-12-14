@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -100,6 +99,7 @@ type ReqSummary struct {
 	DownWireBytes  int64   `json:"down_wire_bytes"`
 	DownSavedRatio float64 `json:"down_saved_ratio"`
 	Via            string  `json:"via"`
+	Error          string  `json:"error,omitempty"`
 }
 
 type ClientApp struct {
@@ -128,6 +128,8 @@ type ClientApp struct {
 	totalTtfbMs     atomic.Int64
 	ttfbReqs        atomic.Int64
 	failOpenReqs    atomic.Int64
+	streamErrors    atomic.Int64
+	uncertainReqs   atomic.Int64
 	passthroughCnt  atomic.Int64
 	totalRawBytes   atomic.Int64
 	totalWireBytes  atomic.Int64
@@ -159,6 +161,69 @@ func defaultLogPath() string {
 	return filepath.Join(defaultDataDir(), "client.log")
 }
 
+type instancePaths struct {
+	dataDir      string
+	configPath   string
+	logPath      string
+	certDir      string
+	overridePath string
+}
+
+func bindInstancePaths(flags *flag.FlagSet) *instancePaths {
+	paths := &instancePaths{}
+	flags.StringVar(&paths.dataDir, "data-dir", "", "Instance directory for config.json, certs, mode.override and tokzip-client.log")
+	flags.StringVar(&paths.configPath, "config", defaultConfigPath(), "Path to config.json")
+	flags.StringVar(&paths.logPath, "log", defaultLogPath(), "Log file path (- for stderr)")
+	flags.StringVar(&paths.certDir, "cert-dir", "", "CA certificate directory")
+	flags.StringVar(&paths.overridePath, "override-path", "", "Path to the mode override file")
+	return paths
+}
+
+func (paths *instancePaths) loadConfig(flags *flag.FlagSet, caCommand bool) (Config, error) {
+	var explicitConfig, explicitLog, explicitDataDir bool
+	flags.Visit(func(option *flag.Flag) {
+		switch option.Name {
+		case "config":
+			explicitConfig = true
+		case "log":
+			explicitLog = true
+		case "data-dir":
+			explicitDataDir = true
+		}
+	})
+	if explicitDataDir {
+		if strings.TrimSpace(paths.dataDir) == "" {
+			return Config{}, errors.New("-data-dir must not be empty")
+		}
+		if !explicitConfig {
+			paths.configPath = filepath.Join(paths.dataDir, "config.json")
+		}
+		if !explicitLog {
+			paths.logPath = filepath.Join(paths.dataDir, "tokzip-client.log")
+		}
+	}
+	cfg, err := readConfig(paths.configPath, caCommand && !explicitConfig)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config %s: %w", paths.configPath, err)
+	}
+	if explicitDataDir {
+		if strings.TrimSpace(cfg.CertDir) == "" {
+			cfg.CertDir = filepath.Join(paths.dataDir, "certs")
+		}
+		if cfg.OverridePath == "" {
+			cfg.OverridePath = filepath.Join(paths.dataDir, "mode.override")
+		}
+	}
+	if paths.overridePath != "" {
+		cfg.OverridePath = paths.overridePath
+	}
+	cfg.CertDir, err = resolveCertDir(paths.certDir, cfg.CertDir)
+	if err != nil {
+		return Config{}, fmt.Errorf("resolve cert dir: %w", err)
+	}
+	return cfg, nil
+}
+
 func setupLogFile(path string) *os.File {
 	if path == "" || path == "-" {
 		return nil
@@ -175,16 +240,23 @@ func setupLogFile(path string) *os.File {
 	return f
 }
 
-func tryReadConfig(path string) (Config, bool) {
-	b, err := os.ReadFile(path)
+func readConfig(path string, optional bool) (Config, error) {
+	data, err := os.ReadFile(path)
+	if optional && errors.Is(err, os.ErrNotExist) {
+		return Config{}, nil
+	}
 	if err != nil {
-		return Config{}, false
+		return Config{}, err
 	}
-	var cfg Config
-	if err := json.Unmarshal(b, &cfg); err != nil {
-		return Config{}, false
+	data = bytes.TrimPrefix(data, []byte("\ufeff"))
+	var cfg *Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, err
 	}
-	return cfg, true
+	if cfg == nil {
+		return Config{}, errors.New("config must be a JSON object")
+	}
+	return *cfg, nil
 }
 
 func resolveCertDir(flagDir, cfgDir string) (string, error) {
@@ -256,9 +328,7 @@ func isInferenceRequest(path string, rawBodyLen int) bool {
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print version and exit")
-	cfgPath := flag.String("config", defaultConfigPath(), "Path to config.json")
-	logPath := flag.String("log", defaultLogPath(), "Log file path (- for stderr)")
-	certDirFlag := flag.String("cert-dir", "", "CA certificate directory")
+	paths := bindInstancePaths(flag.CommandLine)
 	genCA := flag.Bool("gen-ca", false, "Generate local Name-Constrained CA (ca.cer, ca.key) and exit")
 	domainsFlag := flag.String("domains", "", "Comma-separated domains for -gen-ca (default: config target_domains or built-in defaults)")
 	nonCritical := flag.Bool("non-critical", false, "Mark X.509 Name Constraints non-critical when generating CA")
@@ -270,18 +340,17 @@ func main() {
 		return
 	}
 
+	cfg, err := paths.loadConfig(flag.CommandLine, *genCA || *verifyCA)
+	if err != nil {
+		log.Fatalf("tokzip-client: %v", err)
+	}
+	certDir := cfg.CertDir
 	if *genCA {
-		optCfg, hasCfg := tryReadConfig(*cfgPath)
-		certDir, err := resolveCertDir(*certDirFlag, optCfg.CertDir)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "tokzip-client: resolve cert dir failed: %v\n", err)
-			os.Exit(1)
-		}
 		var domains []string
 		if raw := strings.TrimSpace(*domainsFlag); raw != "" {
 			domains = strings.Split(raw, ",")
-		} else if hasCfg && len(optCfg.TargetDomains) > 0 {
-			domains = optCfg.TargetDomains
+		} else if len(cfg.TargetDomains) > 0 {
+			domains = cfg.TargetDomains
 		} else {
 			domains = certs.DefaultAllowedDomains
 		}
@@ -298,12 +367,6 @@ func main() {
 	}
 
 	if *verifyCA {
-		optCfg, _ := tryReadConfig(*cfgPath)
-		certDir, err := resolveCertDir(*certDirFlag, optCfg.CertDir)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "tokzip-client: resolve cert dir failed: %v\n", err)
-			os.Exit(1)
-		}
 		ca, err := certs.LoadCA(certDir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "tokzip-client: load local CA from %s failed: %v\n", certDir, err)
@@ -329,18 +392,10 @@ func main() {
 		return
 	}
 
-	if lf := setupLogFile(*logPath); lf != nil {
+	if lf := setupLogFile(paths.logPath); lf != nil {
 		defer lf.Close()
 	}
 
-	b, err := os.ReadFile(*cfgPath)
-	if err != nil {
-		log.Fatalf("tokzip-client: read config %s: %v", *cfgPath, err)
-	}
-	var cfg Config
-	if err := json.Unmarshal(b, &cfg); err != nil {
-		log.Fatalf("tokzip-client: parse config: %v", err)
-	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:10828"
 	}
@@ -349,10 +404,6 @@ func main() {
 	}
 	cfg.UpstreamSOCKS5 = resolveUpstreamSOCKS5(cfg)
 
-	certDir, err := resolveCertDir(*certDirFlag, cfg.CertDir)
-	if err != nil {
-		log.Fatalf("tokzip-client: certDir: %v", err)
-	}
 	ca, err := certs.LoadCA(certDir)
 	if err != nil {
 		log.Fatalf("tokzip-client: load local CA from %s failed: %v", certDir, err)
@@ -367,6 +418,10 @@ func main() {
 	}
 }
 
+func preserveRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func buildRelayClient(prof RelayProfile, upstreamSOCKS5 string) *http.Client {
 	expectedFP := strings.ToLower(strings.TrimSpace(prof.RelayCertSHA256))
 	tr := &http.Transport{
@@ -379,6 +434,8 @@ func buildRelayClient(prof RelayProfile, upstreamSOCKS5 string) *http.Client {
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       45 * time.Second,
+		ResponseHeaderTimeout: 210 * time.Second,
+		DisableCompression:    true,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 	}
@@ -392,7 +449,7 @@ func buildRelayClient(prof RelayProfile, upstreamSOCKS5 string) *http.Client {
 			return socks5.Dial(ctx, upstreamSOCKS5, addr)
 		}
 	}
-	return &http.Client{Transport: tr}
+	return &http.Client{Transport: tr, CheckRedirect: preserveRedirect}
 }
 
 func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
@@ -427,8 +484,8 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 	for _, prof := range profiles {
 		rt := &relayRuntime{
 			profile:      prof,
-			known:        protocol.NewKnownSet(131072),
-			knownRecipes: protocol.NewRecipeCache(256, 6*time.Hour),
+			known:        protocol.NewKnownSetWithTTL(131072, 4*time.Hour),
+			knownRecipes: protocol.NewRecipeCache(256, 4*time.Hour),
 			fastClient:   buildRelayClient(prof, cfg.UpstreamSOCKS5),
 			bulkClient:   buildRelayClient(prof, cfg.UpstreamSOCKS5),
 		}
@@ -446,6 +503,8 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 180 * time.Second,
+		DisableCompression:    true,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 	}
@@ -459,7 +518,7 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 			return socks5.Dial(ctx, cfg.UpstreamSOCKS5, addr)
 		}
 	}
-	app.directClient = &http.Client{Transport: directTr}
+	app.directClient = &http.Client{Transport: directTr, CheckRedirect: preserveRedirect}
 	app.refreshV2RayHost()
 	return app
 }
@@ -482,6 +541,8 @@ func verifyPinnedCert(expectedFP string) func([][]byte, [][]*x509.Certificate) e
 }
 
 func (a *ClientApp) Run(ctx context.Context) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	stopDet := make(chan struct{})
 	defer close(stopDet)
 	a.detector.Start(stopDet)
@@ -504,12 +565,17 @@ func (a *ClientApp) Run(ctx context.Context) error {
 	adminMux.HandleFunc("/mode", a.handleMode)
 	adminMux.HandleFunc("/relay-health", a.handleRelayHealth)
 	adminMux.HandleFunc("/", a.handleDashboard)
-	adminSrv := &http.Server{Addr: a.cfg.AdminAddr, Handler: adminMux}
+	adminSrv := &http.Server{
+		Addr:              a.cfg.AdminAddr,
+		Handler:           adminMux,
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 	adminLn, err := net.Listen("tcp", a.cfg.AdminAddr)
 	if err != nil {
 		return fmt.Errorf("admin listen %s: %w", a.cfg.AdminAddr, err)
 	}
-	defer adminLn.Close()
+	defer adminSrv.Close()
 	go func() {
 		if err := adminSrv.Serve(adminLn); err != nil && err != http.ErrServerClosed {
 			log.Printf("tokzip-client admin server error: %v", err)
@@ -532,31 +598,48 @@ func (a *ClientApp) Run(ctx context.Context) error {
 	log.Printf("tokzip-client %s listening on %s (admin=%s upstream=%s relays=%d activeRelay=%q proxyHost=%q mode=%s minBytes=%d domains=%d)",
 		Version, a.cfg.ListenAddr, a.cfg.AdminAddr, upstreamDesc, len(a.relays), selName, a.activeProxyHost(), effMode, a.cfg.BroadbandMinBytes, len(a.allowedDomains.List()))
 
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = adminSrv.Shutdown(cctx)
-	}()
+	defer ln.Close()
+	stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stopAccept()
 
 	var wg sync.WaitGroup
+	var acceptErr error
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
-				break
+			if ctx.Err() == nil {
+				acceptErr = err
+				stop()
 			}
-			continue
+			break
 		}
 		wg.Add(1)
 		go func(conn net.Conn) {
 			defer wg.Done()
-			a.handleConn(conn)
+			a.handleConn(ctx, conn)
 		}(c)
 	}
-	wg.Wait()
-	return nil
+	defer a.directClient.CloseIdleConnections()
+	for _, relay := range a.relays {
+		defer relay.fastClient.CloseIdleConnections()
+		defer relay.bulkClient.CloseIdleConnections()
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := adminSrv.Shutdown(shutdown); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return acceptErr
+	case <-shutdown.Done():
+		return shutdown.Err()
+	}
 }
 
 func (a *ClientApp) handleStats(w http.ResponseWriter, r *http.Request) {
@@ -680,6 +763,9 @@ func (a *ClientApp) handleStats(w http.ResponseWriter, r *http.Request) {
 		"downlink_wire_bytes":     dWire,
 		"downlink_saved_percent":  dRatio,
 		"fail_open_requests":      a.failOpenReqs.Load(),
+		"stream_errors":           a.streamErrors.Load(),
+		"uncertain_requests":      a.uncertainReqs.Load(),
+		"image_slim_enabled":      a.cfg.ImageSlimEnabled,
 		"passthrough_conns":       a.passthroughCnt.Load(),
 		"total_raw_bytes":         raw,
 		"total_wire_bytes":        wire,
@@ -723,17 +809,24 @@ func (a *ClientApp) handleMode(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(a.detector.Status())
+	status := a.detector.Status()
+	status.EffectiveMode, _ = a.selectRoute(status)
+	_ = json.NewEncoder(w).Encode(status)
 }
 
-func (a *ClientApp) handleConn(c net.Conn) {
+func (a *ClientApp) handleConn(ctx context.Context, c net.Conn) {
 	defer c.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stopClose()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	br := bufio.NewReader(c)
 	targetHost, targetPort, _, err := socks5.AcceptClientProxy(c, br)
 	if err != nil {
 		return
 	}
 
+	_ = c.SetDeadline(time.Time{})
+	target := net.JoinHostPort(targetHost, strconv.Itoa(targetPort))
 	var peekedPrefix []byte
 	if net.ParseIP(targetHost) != nil && targetPort == 443 {
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -747,20 +840,19 @@ func (a *ClientApp) handleConn(c net.Conn) {
 		}
 	}
 
-	target := net.JoinHostPort(targetHost, strconv.Itoa(targetPort))
 	effMode, relay := a.selectRoute(a.detector.Status())
 	relayUp := relay != nil && time.Now().UnixNano() >= relay.circuitUntil.Load()
 
 	if targetPort != 443 || a.ca == nil || !a.allowedDomains.Allows(targetHost) || effMode == netdetect.ModeBypass || !relayUp {
 		a.passthroughCnt.Add(1)
-		a.passthrough(c, br, peekedPrefix, target)
+		a.passthrough(ctx, c, br, peekedPrefix, target)
 		return
 	}
 
 	leafCert, err := a.ca.CertForDomain(targetHost)
 	if err != nil {
 		a.passthroughCnt.Add(1)
-		a.passthrough(c, br, peekedPrefix, target)
+		a.passthrough(ctx, c, br, peekedPrefix, target)
 		return
 	}
 
@@ -770,54 +862,80 @@ func (a *ClientApp) handleConn(c net.Conn) {
 		NextProtos:   []string{"h2", "http/1.1"},
 		MinVersion:   tls.VersionTLS12,
 	})
-	if err := tlsConn.Handshake(); err != nil {
+	handshake, cancel := context.WithTimeout(ctx, 20*time.Second)
+	err = tlsConn.HandshakeContext(handshake)
+	cancel()
+	if err != nil {
 		return
 	}
 
+	listener := &singleConnListener{conn: tlsConn, done: make(chan struct{})}
 	srv := &http.Server{
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       180 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed || state == http.StateHijacked {
+				_ = listener.Close()
+			}
+		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			a.handleInterceptedHTTP(w, r, targetHost)
 		}),
 	}
-	_ = srv.Serve(&singleConnListener{conn: tlsConn})
+	_ = srv.Serve(listener)
 }
 
 func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request, targetHost string) {
 	t0 := time.Now()
 	a.totalReqs.Add(1)
-
-	var wireInBody []byte
-	if r.Body != nil {
-		var err error
-		wireInBody, err = io.ReadAll(io.LimitReader(r.Body, 64*1024*1024))
-		_ = r.Body.Close()
-		if err != nil {
-			http.Error(w, "read request body error", http.StatusBadRequest)
-			return
-		}
-	}
-
-	plainBody := wireInBody
-	ce := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
-	if ce == "gzip" && len(wireInBody) > 0 {
-		if gr, err := gzip.NewReader(bytes.NewReader(wireInBody)); err == nil {
-			if dec, derr := io.ReadAll(gr); derr == nil {
-				plainBody = dec
-			}
-			_ = gr.Close()
-		}
-	}
-
 	effMode, relay := a.selectRoute(a.detector.Status())
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
+	body := io.Reader(r.Body)
+	length := r.ContentLength
+	direct := func(via string, sent int) {
+		a.forwardDirect(w, r, targetHost, body, length, t0, via, effMode, sent)
+	}
 	if effMode == netdetect.ModeBypass || relay == nil || time.Now().UnixNano() < relay.circuitUntil.Load() {
-		a.forwardDirect(w, r, targetHost, wireInBody, t0, "direct-bypass", effMode)
+		direct("direct-bypass", 0)
 		return
 	}
+	if length > maxRequestBytes {
+		direct("direct-oversize", 0)
+		return
+	}
+	encodings := r.Header.Values("Content-Encoding")
+	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+	if len(encodings) > 1 || (encoding != "" && encoding != "gzip" && encoding != "identity") {
+		direct("direct-encoding", 0)
+		return
+	}
+	wireInBody, err := readForRelay(body, length)
+	if err != nil {
+		http.Error(w, "read request body error", http.StatusBadRequest)
+		return
+	}
+	if len(wireInBody) > maxRequestBytes {
+		body = io.MultiReader(bytes.NewReader(wireInBody), body)
+		direct("direct-oversize", 0)
+		return
+	}
+	body = bytes.NewReader(wireInBody)
+	length = int64(len(wireInBody))
 	if effMode == netdetect.ModeBroadbandDedup && len(wireInBody) < a.cfg.BroadbandMinBytes {
 		a.directSmallReqs.Add(1)
-		a.forwardDirect(w, r, targetHost, wireInBody, t0, "direct-small", effMode)
+		direct("direct-small", 0)
 		return
+	}
+	plainBody := wireInBody
+	if encoding == "gzip" {
+		plainBody, err = decodeUpload(wireInBody)
+		if err != nil || len(plainBody) > maxRequestBytes {
+			direct("direct-encoding", 0)
+			return
+		}
 	}
 
 	slimImages := (effMode == netdetect.ModeSatellite) && a.cfg.ImageSlimEnabled
@@ -833,41 +951,52 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 
 	prep, err := protocol.PreparePayload(meta, plainBody, slimImages, a.slimCache)
 	if err != nil {
-		a.forwardDirect(w, r, targetHost, wireInBody, t0, "direct-prep-err", effMode)
+		direct("direct-prep-err", 0)
 		return
 	}
 
-	frameBytes, sentHashes, st, err := protocol.EncodeFrameV2(prep, protocol.EncodeOptions{
-		Known:        relay.known,
-		KnownRecipes: relay.knownRecipes,
-	})
-	if err != nil {
-		a.forwardDirect(w, r, targetHost, wireInBody, t0, "direct-enc-err", effMode)
+	result, err := postRelayWithHeal(r.Context(), relay, prep)
+	if r.Context().Err() != nil {
+		if result.response != nil {
+			_ = result.response.Body.Close()
+		}
 		return
 	}
-
-	lane := "fast"
-	client := relay.fastClient
-	if len(frameBytes) > FastLaneMaxFrameBytes {
-		lane = "bulk"
-		client = relay.bulkClient
+	totalWireSent := result.stats.WireBytes
+	if result.bypass != "" {
+		direct(result.bypass, totalWireSent)
+		return
 	}
-
-	resp, totalWireSent, finalStats, err := a.postRelayWithHeal(r.Context(), relay, client, prep, frameBytes, sentHashes, st)
 	if err != nil {
-		log.Printf("[RELAY-FAIL-OPEN] tokzip-client relay=%s path=%s err=%v (falling back to direct for 30s)", relay.profile.Name, r.URL.Path, err)
 		relay.circuitUntil.Store(time.Now().Add(30 * time.Second).UnixNano())
-		a.failOpenReqs.Add(1)
-		a.forwardDirect(w, r, targetHost, wireInBody, t0, "fail-open", effMode)
+		if errors.Is(err, errNotSubmitted) {
+			a.failOpenReqs.Add(1)
+			direct("fail-open", totalWireSent)
+			return
+		}
+		a.uncertainReqs.Add(1)
+		a.totalRawBytes.Add(length)
+		a.totalWireBytes.Add(int64(totalWireSent))
+		a.recordHistory(ReqSummary{
+			Time: time.Now().Format("15:04:05"), Path: r.URL.Path, Mode: string(effMode),
+			RawBytes: len(wireInBody), WireBytes: totalWireSent, Lane: result.lane,
+			Via: "relay:" + relay.profile.Name, Status: http.StatusBadGateway,
+			Error: "outcome-unknown", ElapsedMs: time.Since(t0).Milliseconds(),
+		})
+		http.Error(w, "relay response lost; upstream outcome unknown, request not replayed", http.StatusBadGateway)
 		return
 	}
+	resp, finalStats := result.response, result.stats
 	defer resp.Body.Close()
 
 	ttfbMs := max0(time.Since(t0).Milliseconds())
 	a.totalTtfbMs.Add(ttfbMs)
 	a.ttfbReqs.Add(1)
 
-	a.accelReqs.Add(1)
+	stream := forwardResponse(w, resp, r.Method, true)
+	if stream.err == nil && resp.StatusCode < 400 {
+		a.accelReqs.Add(1)
+	}
 	a.totalRawBytes.Add(int64(len(wireInBody)))
 	a.totalWireBytes.Add(int64(totalWireSent))
 	if finalStats.ReusedChunks > 0 {
@@ -890,14 +1019,14 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 		a.headerDedupHit.Add(1)
 	}
 
-	dWire, dRaw := a.streamRelayResponse(w, resp)
+	dWire, dRaw := stream.wire, stream.raw
 	a.downRawBytes.Add(dRaw)
 	a.downWireBytes.Add(dWire)
 
 	savedBytes := int(max0(int64(len(wireInBody) - totalWireSent)))
 	savedRatio := 0.0
 	if len(wireInBody) > 0 {
-		savedRatio = float64(len(wireInBody)-totalWireSent) * 100.0 / float64(len(wireInBody))
+		savedRatio = float64(savedBytes) * 100.0 / float64(len(wireInBody))
 	}
 	downSavedRatio := 0.0
 	if dRaw > 0 {
@@ -916,8 +1045,9 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 		SlimmedImgs:    finalStats.SlimmedImgs,
 		RecipeDeltaHit: finalStats.RecipeDeltaHit,
 		HeaderDedupHit: finalStats.HeaderDedupHit,
-		Lane:           lane,
-		Status:         resp.StatusCode,
+		Lane:           result.lane,
+		Status:         stream.status,
+		Error:          stream.reason(),
 		TtfbMs:         ttfbMs,
 		ElapsedMs:      max0(time.Since(t0).Milliseconds()),
 		DownRawBytes:   dRaw,
@@ -925,178 +1055,56 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 		DownSavedRatio: downSavedRatio,
 		Via:            "relay:" + relay.profile.Name,
 	})
+	a.finishStream(stream)
 }
 
-func (a *ClientApp) postRelayWithHeal(
-	ctx context.Context,
-	relay *relayRuntime,
-	client *http.Client,
-	prep *protocol.PreparedPayload,
-	frameBytes []byte,
-	sentHashes [][32]byte,
-	st protocol.EncodedStats,
-) (*http.Response, int, protocol.EncodedStats, error) {
-	totalWire := len(frameBytes)
-	curFrame := frameBytes
-	curSent := sentHashes
-	curStats := st
-
-	for attempt := 0; attempt < 3; attempt++ {
-		resp, err := a.doRelayPost(ctx, relay, client, curFrame)
-		if err != nil {
-			client.CloseIdleConnections()
-			resp, err = a.doRelayPost(ctx, relay, client, curFrame)
-			if err != nil {
-				return nil, totalWire, curStats, err
-			}
-		}
-
-		if resp.StatusCode != http.StatusPreconditionRequired || resp.Header.Get("X-TokZip-Missing") != "1" {
-			if resp.StatusCode != http.StatusBadGateway && resp.StatusCode < 500 {
-				for _, h := range curSent {
-					relay.known.Mark(h)
-				}
-				if len(prep.TextRecipe) >= protocol.MinDeltaPrefix {
-					relay.knownRecipes.Put(prep.TextRecipeID, prep.TextRecipe)
-				}
-			}
-			return resp, totalWire, curStats, nil
-		}
-
-		var mr protocol.MissingResp
-		decErr := json.NewDecoder(resp.Body).Decode(&mr)
-		_ = resp.Body.Close()
-		if decErr != nil {
-			return nil, totalWire, curStats, fmt.Errorf("relay 428 decode err: %w", decErr)
-		}
-
-		disableDelta := false
-		if mr.BaseMissing {
-			relay.knownRecipes.Clear()
-			disableDelta = true
-		}
-		if len(mr.Missing) > 0 {
-			relay.known.Forget(mr.Missing)
-		}
-
-		nextFrame, nextSent, nextStats, encErr := protocol.EncodeFrameV2(prep, protocol.EncodeOptions{
-			Known:         relay.known,
-			KnownRecipes:  relay.knownRecipes,
-			ForcedMissing: mr.Missing,
-			DisableDelta:  disableDelta,
-		})
-		if encErr != nil {
-			return nil, totalWire, curStats, encErr
-		}
-		totalWire += len(nextFrame)
-		curFrame = nextFrame
-		curSent = append(curSent, nextSent...)
-		curStats = nextStats
-	}
-
-	return nil, totalWire, curStats, errors.New("exceeded 428 self-heal retries")
-}
-
-func (a *ClientApp) doRelayPost(ctx context.Context, relay *relayRuntime, client *http.Client, frameBytes []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, relay.profile.RelayURL, bytes.NewReader(frameBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("X-Relay-Auth", relay.profile.RelayPSK)
-	req.Header.Set("X-Relay-Accept-Encoding", "gzip")
-	req.ContentLength = int64(len(frameBytes))
-	return client.Do(req)
-}
-
-func (a *ClientApp) streamRelayResponse(w http.ResponseWriter, resp *http.Response) (wireRead int64, rawWritten int64) {
-	isGzipped := strings.EqualFold(resp.Header.Get("X-Relay-Encoding"), "gzip")
-	for k, vv := range resp.Header {
-		if strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Transfer-Encoding") ||
-			strings.EqualFold(k, "X-Relay-Encoding") || strings.EqualFold(k, "X-TokZip-Missing") {
-			continue
-		}
-		if isGzipped && strings.EqualFold(k, "Content-Length") {
-			continue
-		}
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	flusher, canFlush := w.(http.Flusher)
-	if canFlush {
-		flusher.Flush()
-	}
-
-	cr := &countingReader{r: resp.Body}
-	var src io.Reader = cr
-	if isGzipped {
-		gr, err := gzip.NewReader(cr)
-		if err != nil {
-			return cr.n, 0
-		}
-		// Ensure streaming gzip reader returns available bytes immediately per flush rather than filling internal buffer.
-		gr.Multistream(false)
-		defer gr.Close()
-		src = gr
-	}
-
-	buf := make([]byte, 8192)
-	for {
-		n, err := src.Read(buf)
-		if n > 0 {
-			rawWritten += int64(n)
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				break
-			}
-			if canFlush {
-				flusher.Flush()
-			}
-		}
-		if err != nil {
-			break
-		}
-	}
-	return cr.n, rawWritten
-}
-
-type countingReader struct {
-	r io.Reader
-	n int64
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
-}
-
-func (a *ClientApp) forwardDirect(w http.ResponseWriter, r *http.Request, targetHost string, body []byte, t0 time.Time, via string, effMode netdetect.Mode) {
+func (a *ClientApp) forwardDirect(w http.ResponseWriter, r *http.Request, targetHost string, body io.Reader, length int64, t0 time.Time, via string, effMode netdetect.Mode, relayBytes int) {
 	outURL := *r.URL
 	outURL.Scheme = "https"
 	outURL.Host = targetHost
-	var bodyReader io.Reader
-	if len(body) > 0 {
-		bodyReader = bytes.NewReader(body)
+	upload := &countingReader{source: body}
+	var bodyReader io.Reader = upload
+	if length == 0 {
+		bodyReader = nil
+	} else {
+		_ = http.NewResponseController(w).EnableFullDuplex()
 	}
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bodyReader)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "cannot construct upstream request", http.StatusBadGateway)
 		return
 	}
 	for k, vv := range r.Header {
-		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Proxy-Connection") {
+		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Proxy-Connection") ||
+			strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") {
 			continue
 		}
 		for _, v := range vv {
 			outReq.Header.Add(k, v)
 		}
 	}
-	outReq.ContentLength = int64(len(body))
+	outReq.ContentLength = length
 	resp, err := a.directClient.Do(outReq)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		uploaded := upload.read.Load()
+		wireBytes := uploaded + int64(relayBytes)
+		a.totalRawBytes.Add(uploaded)
+		a.totalWireBytes.Add(wireBytes)
+		reason, status := "upstream-failed", http.StatusBadGateway
+		if r.Context().Err() != nil {
+			reason, status = "canceled", 0
+		} else if uploaded > 0 && (length < 0 || uploaded >= length) {
+			a.uncertainReqs.Add(1)
+			reason = "outcome-unknown"
+		}
+		a.recordHistory(ReqSummary{
+			Time: time.Now().Format("15:04:05"), Path: r.URL.Path, Mode: string(effMode),
+			RawBytes: int(uploaded), WireBytes: int(wireBytes), Via: via, Status: status,
+			Error: reason, ElapsedMs: time.Since(t0).Milliseconds(),
+		})
+		if status != 0 {
+			http.Error(w, "upstream request failed; request not replayed", status)
+		}
 		return
 	}
 	defer resp.Body.Close()
@@ -1105,55 +1113,31 @@ func (a *ClientApp) forwardDirect(w http.ResponseWriter, r *http.Request, target
 	a.totalTtfbMs.Add(ttfbMs)
 	a.ttfbReqs.Add(1)
 
-	for k, vv := range resp.Header {
-		if strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Transfer-Encoding") {
-			continue
-		}
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	flusher, canFlush := w.(http.Flusher)
-	if canFlush {
-		flusher.Flush()
-	}
-	var downBytes int64
-	buf := make([]byte, 8192)
-	for {
-		n, err := resp.Body.Read(buf)
-		if n > 0 {
-			downBytes += int64(n)
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				break
-			}
-			if canFlush {
-				flusher.Flush()
-			}
-		}
-		if err != nil {
-			break
-		}
-	}
-
-	a.totalRawBytes.Add(int64(len(body)))
-	a.totalWireBytes.Add(int64(len(body)))
+	stream := forwardResponse(w, resp, r.Method, false)
+	rawBytes := upload.read.Load()
+	wireBytes := rawBytes + int64(relayBytes)
+	a.totalRawBytes.Add(rawBytes)
+	a.totalWireBytes.Add(wireBytes)
+	a.downRawBytes.Add(stream.raw)
+	a.downWireBytes.Add(stream.wire)
 	a.recordHistory(ReqSummary{
 		Time:           time.Now().Format("15:04:05"),
 		Path:           r.URL.Path,
 		Mode:           string(effMode),
-		RawBytes:       len(body),
-		WireBytes:      len(body),
+		RawBytes:       int(rawBytes),
+		WireBytes:      int(wireBytes),
 		SavedBytes:     0,
 		SavedRatio:     0,
-		Status:         resp.StatusCode,
+		Status:         stream.status,
+		Error:          stream.reason(),
 		TtfbMs:         ttfbMs,
 		ElapsedMs:      max0(time.Since(t0).Milliseconds()),
-		DownRawBytes:   downBytes,
-		DownWireBytes:  downBytes,
+		DownRawBytes:   stream.raw,
+		DownWireBytes:  stream.wire,
 		DownSavedRatio: 0,
 		Via:            via,
 	})
+	a.finishStream(stream)
 }
 
 func extractV2RayProxyHost(data []byte) string {
@@ -1304,8 +1288,8 @@ func (a *ClientApp) recordHistory(s ReqSummary) {
 	}
 }
 
-func (a *ClientApp) passthrough(c net.Conn, br *bufio.Reader, prefix []byte, target string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+func (a *ClientApp) passthrough(parent context.Context, c net.Conn, br *bufio.Reader, prefix []byte, target string) {
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	var (
 		up  net.Conn
 		err error
@@ -1321,29 +1305,30 @@ func (a *ClientApp) passthrough(c net.Conn, br *bufio.Reader, prefix []byte, tar
 		return
 	}
 	defer up.Close()
-	if len(prefix) > 0 {
-		if _, err := up.Write(prefix); err != nil {
-			return
-		}
-	}
-	if br.Buffered() > 0 {
-		rest := make([]byte, br.Buffered())
-		if _, err := io.ReadFull(br, rest); err == nil {
-			if _, err := up.Write(rest); err != nil {
-				return
+	stopClose := context.AfterFunc(parent, func() { _ = up.Close() })
+	defer stopClose()
+	errc := make(chan error, 2)
+	copyHalf := func(dst net.Conn, src io.Reader) {
+		_, copyErr := io.Copy(dst, src)
+		if copyErr == nil {
+			if writer, ok := dst.(interface{ CloseWrite() error }); ok {
+				copyErr = writer.CloseWrite()
 			}
 		}
+		errc <- copyErr
 	}
-	errc := make(chan error, 2)
-	go func() {
-		_, err := io.Copy(up, c)
-		errc <- err
-	}()
-	go func() {
-		_, err := io.Copy(c, up)
-		errc <- err
-	}()
-	<-errc
+	go copyHalf(up, io.MultiReader(bytes.NewReader(prefix), br))
+	go copyHalf(c, up)
+	if err := <-errc; err != nil {
+		return
+	}
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-errc:
+	case <-parent.Done():
+	case <-timer.C:
+	}
 }
 
 type prefixConn struct {
@@ -1356,16 +1341,16 @@ func (p *prefixConn) Read(b []byte) (int, error) {
 }
 
 type singleConnListener struct {
-	conn net.Conn
-	once sync.Once
-	done chan struct{}
+	conn      net.Conn
+	once      sync.Once
+	closeOnce sync.Once
+	done      chan struct{}
 }
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
 	var c net.Conn
 	l.once.Do(func() {
 		c = l.conn
-		l.done = make(chan struct{})
 	})
 	if c != nil {
 		return c, nil
@@ -1375,13 +1360,7 @@ func (l *singleConnListener) Accept() (net.Conn, error) {
 }
 
 func (l *singleConnListener) Close() error {
-	if l.done != nil {
-		select {
-		case <-l.done:
-		default:
-			close(l.done)
-		}
-	}
+	l.closeOnce.Do(func() { close(l.done) })
 	return nil
 }
 

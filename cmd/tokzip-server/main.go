@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -37,6 +38,53 @@ import (
 
 var Version = "dev"
 
+const (
+	defaultMaxInnerMB            = 128
+	defaultResponseHeaderTimeout = 180 * time.Second
+)
+
+type relayLimits struct {
+	maxInnerMB            int
+	noDownlinkGzip        bool
+	responseHeaderTimeout time.Duration
+}
+
+func bindRelayLimits(flags *flag.FlagSet) *relayLimits {
+	limits := &relayLimits{}
+	flags.IntVar(&limits.maxInnerMB, "max-inner-mb", defaultMaxInnerMB, "Maximum decompressed relay frame size in MiB (1-128)")
+	flags.BoolVar(&limits.noDownlinkGzip, "no-downlink-gzip", false, "Disable relay gzip compression on responses")
+	flags.DurationVar(&limits.responseHeaderTimeout, "response-header-timeout", defaultResponseHeaderTimeout, "Timeout for upstream response headers after upload")
+	return limits
+}
+
+func (limits relayLimits) validate() error {
+	if limits.maxInnerMB < 1 || limits.maxInnerMB > defaultMaxInnerMB {
+		return fmt.Errorf("-max-inner-mb must be within 1..%d", defaultMaxInnerMB)
+	}
+	if limits.responseHeaderTimeout <= 0 {
+		return errors.New("-response-header-timeout must be positive")
+	}
+	return nil
+}
+
+func (server *Server) applyRelayLimits(limits relayLimits) {
+	server.maxInnerBytes = int64(limits.maxInnerMB) << 20
+	server.noDownlinkGzip = limits.noDownlinkGzip
+	transport := server.upstreamTr
+	transport.ResponseHeaderTimeout = limits.responseHeaderTimeout
+	transport.DisableCompression = limits.noDownlinkGzip
+	if limits.maxInnerMB <= 24 {
+		transport.MaxIdleConns = 8
+		transport.MaxIdleConnsPerHost = 4
+	}
+	if limits.maxInnerMB <= 8 {
+		transport.MaxIdleConns = 4
+		transport.MaxIdleConnsPerHost = 2
+		transport.ReadBufferSize = 2048
+		transport.WriteBufferSize = 2048
+	}
+}
+
 type Server struct {
 	psk            string
 	cache          *protocol.ChunkCache
@@ -45,6 +93,8 @@ type Server struct {
 	upstreamBase   string
 	allowedDomains *certs.DomainAllowlist
 	maxRecipes     int
+	maxInnerBytes  int64
+	noDownlinkGzip bool
 	reconstructSem chan struct{}
 	reqCount       atomic.Int64
 	rawBytes       atomic.Int64
@@ -71,6 +121,7 @@ func runMain() error {
 	cacheTTL := flag.Duration("cache-ttl", 6*time.Hour, "Chunk cache TTL")
 	maxRecipes := flag.Int("max-recipes", 256, "In-memory LRU recipe count limit")
 	maxReconstruct := flag.Int("max-reconstruct", 0, "Max concurrent decode+upstream-upload slots (0 = unlimited)")
+	limits := bindRelayLimits(flag.CommandLine)
 	allowedDomainsFlag := flag.String("allowed-domains", strings.Join(certs.DefaultServerAllowedDomains, ","), "Comma-separated allowed upstream AI API domains")
 	genCert := flag.Bool("gen-cert", false, "Generate self-signed ECDSA cert/key and print SHA256 fingerprint, then exit")
 	hostSAN := flag.String("san", "127.0.0.1", "SAN IP or DNS for -gen-cert")
@@ -90,6 +141,9 @@ func runMain() error {
 		return nil
 	}
 
+	if err := limits.validate(); err != nil {
+		return err
+	}
 	pskBytes, err := os.ReadFile(*pskFile)
 	if err != nil {
 		return fmt.Errorf("read psk-file failed: %w", err)
@@ -113,25 +167,37 @@ func runMain() error {
 	allowlist := certs.NewDomainAllowlist(strings.Split(*allowedDomainsFlag, ","))
 	tr := newUpstreamTransport(*upstreamProxy)
 	srv := NewRelayServerWithOptions(psk, int64(*cacheMB)*1024*1024, *cacheTTL, *maxRecipes, *maxReconstruct, tr, "", allowlist)
+	srv.applyRelayLimits(*limits)
 
 	ln, httpSrv, err := srv.ListenAndPrepare(*listenAddr, cert)
 	if err != nil {
 		return err
 	}
-	log.Printf("tokzip-server %s listening on %s (cache=%dMB ttl=%s maxRecipes=%d maxReconstruct=%d upstream=%q domains=%d fp=%s)",
-		Version, *listenAddr, *cacheMB, *cacheTTL, srv.maxRecipes, *maxReconstruct, *upstreamProxy, len(allowlist.List()), fp)
+	log.Printf("tokzip-server %s listening on %s (cache=%dMB ttl=%s maxRecipes=%d maxReconstruct=%d upstreamProxy=%t domains=%d fp=%s)",
+		Version, *listenAddr, *cacheMB, *cacheTTL, srv.maxRecipes, *maxReconstruct, *upstreamProxy != "", len(allowlist.List()), fp)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(cctx)
-	}()
+	return serveAndDrain(ctx, httpSrv, ln, 5*time.Second)
+}
 
-	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		return fmt.Errorf("serve error: %w", err)
+func serveAndDrain(ctx context.Context, server *http.Server, listener net.Listener, grace time.Duration) error {
+	finished := make(chan error, 1)
+	go func() { finished <- server.Serve(listener) }()
+	var serveErr error
+	select {
+	case serveErr = <-finished:
+	case <-ctx.Done():
+		drainCtx, cancel := context.WithTimeout(context.Background(), grace)
+		defer cancel()
+		if err := server.Shutdown(drainCtx); err != nil {
+			_ = server.Close()
+			return fmt.Errorf("shutdown: %w", err)
+		}
+		serveErr = <-finished
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return fmt.Errorf("serve error: %w", serveErr)
 	}
 	return nil
 }
@@ -163,6 +229,7 @@ func NewRelayServerWithOptions(psk string, cacheBytes int64, cacheTTL time.Durat
 		upstreamBase:   upstreamBase,
 		allowedDomains: allowlist,
 		maxRecipes:     maxRecipes,
+		maxInnerBytes:  defaultMaxInnerMB << 20,
 		reconstructSem: sem,
 	}
 }
@@ -199,6 +266,7 @@ func newUpstreamTransport(upstreamSOCKS string) *http.Transport {
 		IdleConnTimeout:       120 * time.Second,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
+		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
 	}
 	if upstreamSOCKS != "" {
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -229,20 +297,40 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	cnt, bytesUsed := s.cache.Stats()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":              true,
-		"version":         2,
-		"version_str":     Version,
-		"allowed_domains": s.allowedDomains.List(),
-		"reqs":            s.reqCount.Load(),
-		"raw_bytes":       s.rawBytes.Load(),
-		"wire_bytes":      s.wireBytes.Load(),
-		"down_raw_bytes":  s.downRaw.Load(),
-		"down_wire_bytes": s.downWire.Load(),
-		"missing_reqs":    s.missingReqs.Load(),
-		"cache_chunks":    cnt,
-		"cache_bytes":     bytesUsed,
-		"recipes_cached":  s.recipes.Len(),
+		"ok":                   true,
+		"version":              2,
+		"version_str":          Version,
+		"allowed_domains":      s.allowedDomains.List(),
+		"reqs":                 s.reqCount.Load(),
+		"raw_bytes":            s.rawBytes.Load(),
+		"wire_bytes":           s.wireBytes.Load(),
+		"down_raw_bytes":       s.downRaw.Load(),
+		"down_wire_bytes":      s.downWire.Load(),
+		"missing_reqs":         s.missingReqs.Load(),
+		"cache_chunks":         cnt,
+		"cache_bytes":          bytesUsed,
+		"cache_capacity_bytes": s.cache.Capacity(),
+		"max_inner_bytes":      s.maxInnerBytes,
+		"downlink_gzip":        !s.noDownlinkGzip,
+		"recipes_cached":       s.recipes.Len(),
 	})
+}
+
+func (server *Server) decodeRelayFrame(request *http.Request) (protocol.RelayMeta, *protocol.ReconstructedBody, protocol.MissingResp, int64, error) {
+	if request.ContentLength > protocol.MaxWireBytes {
+		return protocol.RelayMeta{}, nil, protocol.MissingResp{}, 0, protocol.ErrFrameTooLarge
+	}
+	wire := &io.LimitedReader{R: request.Body, N: protocol.MaxWireBytes + 1}
+	meta, body, missing, size, err := protocol.DecodeStreamV2Limited(wire, server.cache, server.recipes, server.maxInnerBytes)
+	if !errors.Is(err, protocol.ErrFrameTooLarge) {
+		if _, drainErr := io.Copy(io.Discard, wire); err == nil {
+			err = drainErr
+		}
+	}
+	if wire.N == 0 {
+		return protocol.RelayMeta{}, nil, protocol.MissingResp{}, protocol.MaxWireBytes + 1, protocol.ErrFrameTooLarge
+	}
+	return meta, body, missing, size, err
 }
 
 func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
@@ -273,7 +361,18 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseSem()
 
-	meta, body, mr, wireLen, err := protocol.DecodeStreamV2(io.LimitReader(r.Body, 64*1024*1024), s.cache, s.recipes)
+	meta, body, mr, wireLen, err := s.decodeRelayFrame(r)
+	if errors.Is(err, protocol.ErrFrameTooLarge) {
+		releaseSem()
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+		w.Header().Set("X-TokZip-Bypass", "1")
+		if frameID := r.Header.Get("X-TokZip-Frame"); frameID != "" && len(frameID) <= 128 {
+			w.Header().Set("X-TokZip-Frame", frameID)
+		}
+		http.Error(w, "relay frame exceeds size limit", http.StatusRequestEntityTooLarge)
+		return
+	}
 	_ = r.Body.Close()
 	if err != nil {
 		log.Printf("[RELAY-BAD-FRAME] wire=%d err=%v", wireLen, err)
@@ -301,26 +400,23 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	s.rawBytes.Add(rawLen)
 	s.wireBytes.Add(wireLen)
 
-	var reqBody io.Reader
+	var reqBody io.ReadCloser
 	if rawLen > 0 {
 		reqBody = body.NewReader()
 	}
 	outReq, err := http.NewRequestWithContext(r.Context(), meta.Method, targetURL, reqBody)
 	if err != nil {
+		if reqBody != nil {
+			_ = reqBody.Close()
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
-	}
-	if rawLen > 0 {
-		rb := body
-		outReq.GetBody = func() (io.ReadCloser, error) {
-			return rb.NewReader(), nil
-		}
 	}
 	for k, vv := range meta.Headers {
 		lk := strings.ToLower(k)
 		if lk == "host" || lk == "connection" || lk == "proxy-connection" ||
 			lk == "content-length" || lk == "content-encoding" || lk == "transfer-encoding" ||
-			lk == "x-relay-auth" {
+			lk == "x-relay-auth" || lk == "x-tokzip-frame" {
 			continue
 		}
 		for _, v := range vv {
@@ -336,16 +432,17 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	outReq = nil
 	releaseSem()
 	if err != nil {
-		log.Printf("[UPSTREAM-ERR] target=%s wire=%d raw=%d err=%v elapsed=%s",
+		log.Printf("[UPSTREAM-ERR] target=%s wire=%d raw=%d err=%T elapsed=%s",
 			safeTargetPath(targetURL), wireLen, rawLen, err, time.Since(t0).Round(time.Millisecond))
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "upstream request failed; outcome unknown", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
 	for k, vv := range resp.Header {
 		if strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Transfer-Encoding") ||
-			strings.EqualFold(k, "X-TokZip-Missing") || strings.EqualFold(k, "X-Relay-Encoding") {
+			strings.EqualFold(k, "X-TokZip-Missing") || strings.EqualFold(k, "X-TokZip-Bypass") ||
+			strings.EqualFold(k, "X-TokZip-Frame") || strings.EqualFold(k, "X-Relay-Encoding") {
 			continue
 		}
 		for _, v := range vv {
@@ -353,60 +450,101 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	useGzipDown := strings.Contains(strings.ToLower(r.Header.Get("X-Relay-Accept-Encoding")), "gzip") &&
+	hasBody := meta.Method != http.MethodHead && resp.StatusCode >= 200 && resp.StatusCode != http.StatusNoContent &&
+		resp.StatusCode != http.StatusResetContent && resp.StatusCode != http.StatusNotModified
+	useGzipDown := hasBody && !s.noDownlinkGzip && strings.Contains(strings.ToLower(r.Header.Get("X-Relay-Accept-Encoding")), "gzip") &&
 		resp.Header.Get("Content-Encoding") == "" &&
 		isCompressibleCT(resp.Header.Get("Content-Type"))
 
-	if useGzipDown {
+	if useGzipDown || !hasBody {
 		w.Header().Del("Content-Length")
+	}
+	if useGzipDown {
 		w.Header().Set("X-Relay-Encoding", "gzip")
 	}
 	w.WriteHeader(resp.StatusCode)
-
-	flusher, canFlush := w.(http.Flusher)
-	if canFlush {
-		flusher.Flush()
+	var respRaw, respWire int64
+	if hasBody {
+		respRaw, respWire, err = s.writeRelayStream(w, resp.Body, useGzipDown)
 	}
-
-	var respRaw int64
-	cw := &countingWriter{w: w}
-	var gz *gzip.Writer
-	var dst io.Writer = cw
-	if useGzipDown {
-		gz, _ = gzip.NewWriterLevel(cw, gzip.BestSpeed)
-		dst = gz
+	s.downRaw.Add(respRaw)
+	s.downWire.Add(respWire)
+	if err != nil {
+		log.Printf("[RELAY-INTERRUPTED] path=%s status=%d respRaw=%d respWire=%d err=%v", safeTargetPath(targetURL), resp.StatusCode, respRaw, respWire, err)
+		panic(http.ErrAbortHandler)
 	}
+	log.Printf("[RELAY-OK] path=%s wire=%d raw=%d status=%d respRaw=%d respWire=%d elapsed=%s",
+		safeTargetPath(targetURL), wireLen, rawLen, resp.StatusCode, respRaw, respWire, time.Since(t0).Round(time.Millisecond))
+}
 
-	buf := make([]byte, 8192)
+func (server *Server) writeRelayStream(writer http.ResponseWriter, source io.Reader, compress bool) (int64, int64, error) {
+	controller := http.NewResponseController(writer)
+	flush := func() error {
+		err := controller.Flush()
+		if errors.Is(err, http.ErrNotSupported) {
+			return nil
+		}
+		return err
+	}
+	counter := &countingWriter{w: writer}
+	var output io.Writer = counter
+	var compressor *gzip.Writer
+	if compress {
+		var err error
+		compressor, err = gzip.NewWriterLevel(counter, gzip.BestSpeed)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := compressor.Flush(); err != nil {
+			return 0, counter.n, err
+		}
+		output = compressor
+	}
+	if err := flush(); err != nil {
+		return 0, counter.n, err
+	}
+	bufferSize := 8192
+	if server.maxInnerBytes <= 24<<20 {
+		bufferSize = 4096
+	}
+	buffer := make([]byte, bufferSize)
+	var rawBytes int64
 	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			respRaw += int64(n)
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				break
+		count, readErr := source.Read(buffer)
+		if count > 0 {
+			rawBytes += int64(count)
+			written, err := output.Write(buffer[:count])
+			if err != nil {
+				return rawBytes, counter.n, err
 			}
-			if gz != nil {
-				_ = gz.Flush()
+			if written != count {
+				return rawBytes, counter.n, io.ErrShortWrite
 			}
-			if canFlush {
-				flusher.Flush()
+			if compressor != nil {
+				if err := compressor.Flush(); err != nil {
+					return rawBytes, counter.n, err
+				}
+			}
+			if err := flush(); err != nil {
+				return rawBytes, counter.n, err
 			}
 		}
-		if rerr != nil {
+		if readErr == io.EOF {
 			break
 		}
-	}
-	if gz != nil {
-		_ = gz.Close()
-		if canFlush {
-			flusher.Flush()
+		if readErr != nil {
+			return rawBytes, counter.n, readErr
 		}
 	}
-
-	s.downRaw.Add(respRaw)
-	s.downWire.Add(cw.n)
-	log.Printf("[RELAY-OK] path=%s wire=%d raw=%d status=%d respRaw=%d respWire=%d elapsed=%s",
-		safeTargetPath(targetURL), wireLen, rawLen, resp.StatusCode, respRaw, cw.n, time.Since(t0).Round(time.Millisecond))
+	if compressor != nil {
+		if err := compressor.Close(); err != nil {
+			return rawBytes, counter.n, err
+		}
+		if err := flush(); err != nil {
+			return rawBytes, counter.n, err
+		}
+	}
+	return rawBytes, counter.n, nil
 }
 
 type countingWriter struct {

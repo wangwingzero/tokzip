@@ -117,34 +117,36 @@ func Dial(ctx context.Context, proxyAddr, target string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	var d net.Dialer
-	c, err := d.DialContext(ctx, "tcp", proxyAddr)
+	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(dialCtx, "tcp", proxyAddr)
 	if err != nil {
 		return nil, err
 	}
-	success := false
-	defer func() {
-		if !success {
-			_ = c.Close()
-		}
-	}()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = c.SetDeadline(dl)
-		defer func() {
-			if success {
-				_ = c.SetDeadline(time.Time{})
-			}
-		}()
+	stopClose := context.AfterFunc(dialCtx, func() { _ = conn.Close() })
+	err = handshake(conn, host, port)
+	stopClose()
+	if ctxErr := dialCtx.Err(); ctxErr != nil {
+		err = ctxErr
 	}
-	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+	if err != nil {
+		_ = conn.Close()
 		return nil, err
+	}
+	return conn, nil
+}
+
+func handshake(conn net.Conn, host string, port int) error {
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return err
 	}
 	resp := make([]byte, 2)
-	if _, err := io.ReadFull(c, resp); err != nil {
-		return nil, err
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		return err
 	}
 	if resp[0] != 0x05 || resp[1] != 0x00 {
-		return nil, fmt.Errorf("socks5 auth rejected: %v", resp)
+		return fmt.Errorf("socks5 auth rejected: %v", resp)
 	}
 	var buf bytes.Buffer
 	buf.Write([]byte{0x05, 0x01, 0x00})
@@ -158,7 +160,7 @@ func Dial(ctx context.Context, proxyAddr, target string) (net.Conn, error) {
 		}
 	} else {
 		if len(host) > 255 {
-			return nil, errors.New("hostname too long")
+			return errors.New("hostname too long")
 		}
 		buf.WriteByte(0x03)
 		buf.WriteByte(byte(len(host)))
@@ -167,32 +169,29 @@ func Dial(ctx context.Context, proxyAddr, target string) (net.Conn, error) {
 	var pb [2]byte
 	binary.BigEndian.PutUint16(pb[:], uint16(port))
 	buf.Write(pb[:])
-	if _, err := c.Write(buf.Bytes()); err != nil {
-		return nil, err
+	if _, err := conn.Write(buf.Bytes()); err != nil {
+		return err
 	}
 	rep := make([]byte, 4)
-	if _, err := io.ReadFull(c, rep); err != nil {
-		return nil, err
+	if _, err := io.ReadFull(conn, rep); err != nil {
+		return err
 	}
 	if rep[1] != 0x00 {
-		return nil, fmt.Errorf("socks5 connect error code=%d", rep[1])
+		return fmt.Errorf("socks5 connect error code=%d", rep[1])
 	}
+	var err error
 	switch rep[3] {
 	case 0x01:
-		_, err = io.ReadFull(c, make([]byte, 6))
+		_, err = io.ReadFull(conn, make([]byte, 6))
 	case 0x03:
 		lb := make([]byte, 1)
-		if _, err = io.ReadFull(c, lb); err == nil {
-			_, err = io.ReadFull(c, make([]byte, int(lb[0])+2))
+		if _, err = io.ReadFull(conn, lb); err == nil {
+			_, err = io.ReadFull(conn, make([]byte, int(lb[0])+2))
 		}
 	case 0x04:
-		_, err = io.ReadFull(c, make([]byte, 18))
+		_, err = io.ReadFull(conn, make([]byte, 18))
 	}
-	if err != nil {
-		return nil, err
-	}
-	success = true
-	return c, nil
+	return err
 }
 
 func PeekClientHelloBytes(br *bufio.Reader) ([]byte, error) {
@@ -201,7 +200,7 @@ func PeekClientHelloBytes(br *bufio.Reader) ([]byte, error) {
 		return nil, err
 	}
 	if hdr[0] != 0x16 {
-		return hdr, nil
+		return nil, nil
 	}
 	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
 	if recLen > 16384 {

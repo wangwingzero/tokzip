@@ -11,7 +11,7 @@
     "api.anthropic.com"
   ],
   "broadband_min_bytes": 65536,
-  "image_slim_enabled": true,
+  "image_slim_enabled": false,
   "relays": [
     {
       "name": "primary",

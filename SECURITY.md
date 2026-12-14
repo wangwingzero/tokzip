@@ -13,7 +13,7 @@ Fixes land on `main` and in the next tagged release.
 
 ## Threat Model & Security Boundaries
 
-TokZip sits between your local AI coding tools and your own remote relay server (`tokzip-server`) to deduplicate repeated long-context payloads across WAN links. Below is the exact contract for what TokZip handles, isolates, and refuses.
+TokZip sits between your local AI coding tools and your own remote relay server (`tokzip-server`) to deduplicate repeated long-context payloads across WAN links. These behaviors describe the current source, not every published binary. Upgrade the relay without changing its resource profile, then upgrade **all clients** before applying new `--micro` or `--low-mem` limits. Older clients pass relay budget `413` errors to callers instead of recognizing the fallback marker.
 
 ### 1. Local X.509 Name-Constrained CA (Cryptographic Domain Lock)
 
@@ -35,13 +35,14 @@ Every hop between `tokzip-client` and `tokzip-server` enforces four layers of de
 
 ### 3. Replay & Header-Injection Safety
 
-- `tokzip-client` performs automatic missing-chunk self-heal retries (up to 3 attempts) **only** when `tokzip-server` rejects a frame before invoking the upstream API with both `HTTP 428 Precondition Required` and the explicit header `X-TokZip-Missing: 1`.
-- `tokzip-server` strips `X-TokZip-Missing` and `X-Relay-Encoding` from upstream API responses before forwarding response headers back to the client, so an upstream service cannot trick the client into replaying a POST request or spoofing downlink decompression.
-- Upstream 4xx/5xx application errors are returned as-is and never replayed.
+- A client may fall back to its configured upstream (SOCKS5 or direct) only before submission or after the relay explicitly confirms it has not forwarded the request. Bodies over 64 MiB and unsupported content encodings bypass deduplication intact, not as a truncated prefix.
+- `428` plus `X-TokZip-Missing: 1` authorizes bounded missing-chunk repair. An unmarked `428` clears the client's cache hints for future requests without retrying the current one.
+- `413` permits fallback only with `X-TokZip-Bypass: 1` and the matching per-attempt `X-TokZip-Frame` receipt. Old relays without this confirmation cannot authorize a retry. The relay strips both headers, `X-TokZip-Missing` and `X-Relay-Encoding` from provider responses.
+- If submission may have occurred but no response is available, the client returns `502` without resending. This does **not** prove that the provider did not process or bill the request. Check the original outcome before any manual retry. A stream interrupted after response headers cannot be replaced by a fresh response; it is not replayed either.
 
 ### 4. RAM-Only Deduplication Storage & Privacy
 
-- **Zero Disk Persistence of Payloads**: Server chunk cache (`ChunkCache`), recipe cache (`RecipeCache`), client known-hash index (`KnownSet`), and optional satellite image slimming cache (`SlimCache`) live exclusively in bounded in-memory LRU structures with TTL expiration. Payloads are never written to disk and vanish immediately on process restart or exit.
+- **In-memory caches**: The relay keeps chunks and recipes in bounded memory caches with expiration. The client's known-hash index and optional image cache also live in memory. TokZip does not persist these caches across restarts. The relay reconstructs the provider request in plaintext in memory; use a relay you trust.
 - **Zero Body / Credential Logging**:
   - `tokzip-client` and `tokzip-server` logs record only operational metadata (sanitized URL path without query string, byte counts, chunk/recipe stats, HTTP status, elapsed latency, and error summaries).
   - Request bodies, response bodies, prompt text, `Authorization` headers, cookies, API keys, and `relay_psk` are **never** written to logs or returned by `GET /stats` or `GET /relay-health`.
@@ -66,13 +67,15 @@ Never commit `config.json`, `psk.key`, `ca.key`, or `server.key` to version cont
 
 - **Loopback-Only Local Listeners**: `tokzip-client` binds `127.0.0.1:10828` (proxy) and `127.0.0.1:10829` (dashboard/admin) by default. Do **not** bind `admin_addr` to `0.0.0.0` or a LAN interface, as the local admin API (`GET /stats`, `POST /mode`, `GET /relay-health`) has no inbound authentication.
 - **Zero IDE Patching**: `tokzip-launch` injects proxy and `NODE_EXTRA_CA_CERTS` environment variables externally without altering IDE binaries or global OS proxy settings.
-- **Fail-Open Availability**: If the relay is unreachable or fails, a 30-second circuit breaker automatically fails open to direct / upstream SOCKS5 forwarding so your AI tools stay usable.
+- **Circuit breaker**: When tripped, the 30-second breaker routes subsequent requests via the configured upstream. It never authorizes replay of a request whose outcome is unknown. `/stats` separates `fail_open_requests`, `uncertain_requests` and `stream_errors`; check the current session rather than a lifetime total alone.
 
-### 7. Deployment Trust Boundary (Single-Owner Relay in v1.0)
+### 7. Deployment Trust Boundary (Single-Owner Relay)
 
-- TokZip v1.0.0 uses a single shared in-memory chunk LRU per `tokzip-server` instance protected by a 256-bit PSK, intended for **single-owner / single-trust-boundary** personal deployments.
+- A `tokzip-server` instance uses a shared in-memory chunk cache and PSK, intended for **single-owner / single-trust-boundary** personal deployments.
 - **Do not share a single `tokzip-server` instance across mutually untrusted tenants.** If multiple independent users need relays, run separate `tokzip-server` processes with distinct PSKs and TLS certificates per trust boundary.
 
 ### 8. Honest Scope Reminder
 
-TokZip saves **network wire bytes and upload time** by reconstructing the exact original HTTP request on the relay (except when opt-in `satellite` lossy image slimming is explicitly enabled). It does **not** reduce LLM input tokens or API billing; it complements provider-side prompt caching.
+TokZip targets **network wire bytes and upload time**, not token billing. The examples set `image_slim_enabled` to `false`. When explicitly enabled, effective `satellite` mode (including automatic selection) may resize or re-encode images as JPEG, changing provider input and possibly billing or cache behavior. Leave the option off or select `satellite-lossless` when original images matter.
+
+The `--micro` and `--low-mem` profiles constrain cache, inner-frame size and reconstruction concurrency. `GOMEMLIMIT` is a Go runtime soft target, not an RSS cap; `GOMAXPROCS=1` is not a CPU quota. Account for shared services and check actual resource usage before increasing load. See [resource profiles](AI_DEPLOY.md#resources).

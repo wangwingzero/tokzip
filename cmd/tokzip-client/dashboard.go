@@ -30,6 +30,10 @@ type RelayHealthItem struct {
 	RecipesCached int64  `json:"recipes_cached"`
 	LatencyMs     int64  `json:"latency_ms"`
 	Error         string `json:"error"`
+
+	CacheCapacityBytes int64 `json:"cache_capacity_bytes,omitempty"`
+	MaxInnerBytes      int64 `json:"max_inner_bytes,omitempty"`
+	DownlinkGzip       *bool `json:"downlink_gzip,omitempty"`
 }
 
 type RelayHealthResponse struct {
@@ -49,6 +53,10 @@ type serverHealthzPayload struct {
 	CacheChunks   int64 `json:"cache_chunks"`
 	CacheBytes    int64 `json:"cache_bytes"`
 	RecipesCached int64 `json:"recipes_cached"`
+
+	CacheCapacityBytes int64 `json:"cache_capacity_bytes"`
+	MaxInnerBytes      int64 `json:"max_inner_bytes"`
+	DownlinkGzip       *bool `json:"downlink_gzip"`
 }
 
 func (a *ClientApp) handleDashboard(w http.ResponseWriter, r *http.Request) {
@@ -162,6 +170,9 @@ func (a *ClientApp) probeOneRelayHealth(parentCtx context.Context, idx int, rt *
 
 	item.OK = payload.OK
 	item.CacheBytes = payload.CacheBytes
+	item.CacheCapacityBytes = payload.CacheCapacityBytes
+	item.MaxInnerBytes = payload.MaxInnerBytes
+	item.DownlinkGzip = payload.DownlinkGzip
 	item.CacheChunks = payload.CacheChunks
 	item.MissingReqs = payload.MissingReqs
 	item.Reqs = payload.Reqs

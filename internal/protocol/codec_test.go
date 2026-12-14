@@ -11,18 +11,23 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	mathrand "math/rand/v2"
 	"strings"
 	"testing"
 	"time"
 )
 
+func benchmarkNoise(width, height int) []byte {
+	noise := make([]byte, width*height*3)
+	seed := sha256.Sum256([]byte(fmt.Sprintf("tokzip:%dx%d", width, height)))
+	_, _ = mathrand.NewChaCha8(seed).Read(noise)
+	return noise
+}
+
 func makeLargeNoisyPNG(t *testing.T, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	noise := make([]byte, w*h*3)
-	if _, err := rand.Read(noise); err != nil {
-		t.Fatal(err)
-	}
+	noise := benchmarkNoise(w, h)
 	idx := 0
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
@@ -47,10 +52,7 @@ func makeLargeNoisyPNG(t *testing.T, w, h int) []byte {
 func makeLargeNoisyJPEG(t *testing.T, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	noise := make([]byte, w*h*3)
-	if _, err := rand.Read(noise); err != nil {
-		t.Fatal(err)
-	}
+	noise := benchmarkNoise(w, h)
 	idx := 0
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
@@ -149,9 +151,8 @@ func TestMultiTurnFastCDCAndSlim(t *testing.T) {
 	if len(frame1) > len(turn1Raw)*30/100 {
 		t.Fatalf("expected Turn 1 wire size <=30%% of raw (%d), got %d", len(turn1Raw), len(frame1))
 	}
-	t.Logf("Turn 1 (satellite v2): raw=%.2f MB -> wire=%.2f MB (saved %.1f%%, slimmed=%d)",
-		float64(len(turn1Raw))/1048576, float64(len(frame1))/1048576,
-		float64(len(turn1Raw)-len(frame1))*100/float64(len(turn1Raw)), st1.SlimmedImgs)
+	t.Logf("Turn 1 (satellite v2): raw=%d B -> wire=%d B (slimmed=%d)",
+		len(turn1Raw), len(frame1), st1.SlimmedImgs)
 
 	_, body1, mr1, err := DecodeAndReconstructV2(frame1, serverCache, serverRecipes)
 	if err != nil || mr1.BaseMissing || len(mr1.Missing) > 0 {
@@ -176,9 +177,8 @@ func TestMultiTurnFastCDCAndSlim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("Turn 2 (satellite v2): raw=%.2f MB -> wire=%.2f KB (saved %.4f%%, hit=%d, new=%d, delta=%v, hdrDedup=%v)",
-		float64(len(turn2Raw))/1048576, float64(len(frame2))/1024,
-		float64(len(turn2Raw)-len(frame2))*100/float64(len(turn2Raw)), st2.ReusedChunks, st2.NewChunks, st2.RecipeDeltaHit, st2.HeaderDedupHit)
+	t.Logf("Turn 2 (satellite v2): raw=%d B -> wire=%d B (hit=%d, new=%d, delta=%v, hdrDedup=%v)",
+		len(turn2Raw), len(frame2), st2.ReusedChunks, st2.NewChunks, st2.RecipeDeltaHit, st2.HeaderDedupHit)
 	if !st2.RecipeDeltaHit || !st2.HeaderDedupHit {
 		t.Fatalf("expected both RecipeDeltaHit and HeaderDedupHit in Turn 2, got %+v", st2)
 	}
@@ -258,7 +258,7 @@ func TestMultiTurnFastCDCAndSlim(t *testing.T) {
 	if !bytes.Equal(bodyM, turn1Raw) {
 		t.Fatalf("metered lossless mode altered payload bytes! orig=%d got=%d", len(turn1Raw), len(bodyM))
 	}
-	t.Logf("Metered 100%% lossless byte-for-byte verified (%s)", fmt.Sprintf("%d bytes", len(bodyM)))
+	t.Logf("Metered 100%% lossless byte-for-byte verified (%d bytes)", len(bodyM))
 }
 
 func TestOversizedJPEGSlimming(t *testing.T) {
@@ -281,8 +281,8 @@ func TestOversizedJPEGSlimming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("JPEG slimming: raw=%.1f KB -> wire=%.1f KB (origJPG=%.1f KB)",
-		float64(len(payload))/1024, float64(len(frame))/1024, float64(len(bigJPG))/1024)
+	t.Logf("JPEG slimming: raw=%d B -> wire=%d B (origJPG=%d B)",
+		len(payload), len(frame), len(bigJPG))
 	if len(frame) >= len(payload)*50/100 {
 		t.Fatalf("expected slimmed JPEG frame <50%% of raw payload (%d), got %d", len(payload), len(frame))
 	}
@@ -337,8 +337,8 @@ func TestRecipeSubsliceDeltaWithChangingPrefix(t *testing.T) {
 	if err != nil || mr2.BaseMissing || len(mr2.Missing) > 0 || !bytes.Equal(b2, t2Raw) {
 		t.Fatalf("t2 subslice reconstruct failed: err=%v mr=%+v", err, mr2)
 	}
-	t.Logf("Subslice delta (changed prefix): raw=%.2f MB -> wire=%d B (hit=%d new=%d)",
-		float64(len(t2Raw))/1048576, len(f2), st2.ReusedChunks, st2.NewChunks)
+	t.Logf("Subslice delta (changed prefix): raw=%d B -> wire=%d B (hit=%d new=%d)",
+		len(t2Raw), len(f2), st2.ReusedChunks, st2.NewChunks)
 
 	// Clear server recipes and ensure BaseMissing triggers cleanly
 	sRecipes.Clear()

@@ -1,34 +1,40 @@
 ﻿#Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [int]$TickSeconds = 3,
+    [int]$TickSeconds = 5,
     [switch]$Once,
     [switch]$NoAutoStart,
+    [switch]$LegacyAgy,
+    [switch]$OpenDashboard,
+    [switch]$MonitorOnly,
     [string]$TargetExe = '',
     [string]$DataDir = '',
-    [string]$AdminUrl = 'http://127.0.0.1:10829'
+    [string]$AdminUrl = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
-try {
-    $null = cmd /c 'chcp 65001 >nul'
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [Console]::InputEncoding  = $utf8NoBom
-    [Console]::OutputEncoding = $utf8NoBom
-    $OutputEncoding           = $utf8NoBom
-} catch {}
+if (-not $Once -and -not $OpenDashboard) {
+    try {
+        $null = cmd /c 'chcp 65001 >nul'
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [Console]::InputEncoding  = $utf8NoBom
+        [Console]::OutputEncoding = $utf8NoBom
+        $OutputEncoding           = $utf8NoBom
+    } catch {}
+}
 
 $ESC = [string][char]27
 
-if (-not $DataDir) {
-    $DataDir = Join-Path $env:LOCALAPPDATA 'tokzip'
-}
-$AdminUrl = $AdminUrl.TrimEnd('/')
+$DefaultDataDir = Join-Path $env:LOCALAPPDATA 'tokzip'
+if (-not $DataDir) { $DataDir = $DefaultDataDir }
+$DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
+if ($DataDir.Length -gt 3) { $DataDir = $DataDir.TrimEnd('\') }
+if ($TargetExe) { $TargetExe = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetExe) }
+$script:RequestedAdminUrl = $AdminUrl
+$AdminUrl = 'http://127.0.0.1:10829'
 
 $ClientExe    = Join-Path $DataDir 'tokzip-client.exe'
-$NewClientExe = Join-Path $DataDir 'tokzip-client.new.exe'
-$BakClientExe = Join-Path $DataDir 'tokzip-client.bak.exe'
 $ClientCfg    = Join-Path $DataDir 'config.json'
 $LaunchExe    = Join-Path $DataDir 'tokzip-launch.exe'
 
@@ -51,9 +57,9 @@ $script:LastWinWidth          = 0
 $script:LastWinHeight         = 0
 $script:LastRenderedLines     = 0
 $script:UseVT                 = $false
-$script:RelayHealthSupported  = $null
-$script:LastRelayHealthAutoAt = [datetime]::MinValue
 $script:LastClientUptime      = -1
+$script:LastClientStartedAt   = ''
+$script:LastClientId          = 0
 
 $script:AnsiColorMap = @{
     'Black'       = "$ESC[30m"
@@ -98,24 +104,57 @@ function Get-PropValue {
     return $prop.Value
 }
 
+function Get-LocalEndpoint {
+    param([string]$Address)
+    if ($Address -notmatch '^(?:http://)?(\[[^\]]+\]|[^:/?#@\s]+):(\d{1,5})/?$') { throw 'Invalid endpoint' }
+    $hostText = $Matches[1].Trim([char[]]'[]')
+    $port = [int]$Matches[2]
+    if ($hostText -eq 'localhost') { $hostText = '127.0.0.1' }
+    $addressValue = [Net.IPAddress]::Parse($hostText)
+    if (-not [Net.IPAddress]::IsLoopback($addressValue) -or $port -lt 1 -or $port -gt 65535) { throw 'Invalid local endpoint' }
+    $hostPart = if ($addressValue.AddressFamily -eq 'InterNetworkV6') { "[$addressValue]" } else { "$addressValue" }
+    return [pscustomobject]@{ Address = $addressValue.ToString(); Port = $port; Url = "http://${hostPart}:$port" }
+}
+
 function Load-ConfigPorts {
-    if (-not (Test-Path -LiteralPath $ClientCfg)) { return }
+    $script:EndpointsValid = $false
+    $script:ConfigMatches = $false
     try {
-        $cfg = Get-Content -LiteralPath $ClientCfg -Raw -Encoding UTF8 | ConvertFrom-Json
-        $lAddr = [string](Get-PropValue $cfg 'listen_addr' '')
-        if ($lAddr -match ':(\d+)$') {
-            $script:ListenPort = [int]$Matches[1]
+        $cfg = $null
+        if (Test-Path -LiteralPath $ClientCfg) {
+            $cfg = Get-Content -LiteralPath $ClientCfg -Raw -Encoding UTF8 | ConvertFrom-Json
         }
-        $uAddr = [string](Get-PropValue $cfg 'upstream_socks5' '')
+        $listenAddr = [string](Get-PropValue $cfg 'listen_addr' '')
+        $adminAddr = [string](Get-PropValue $cfg 'admin_addr' '')
+        if (-not $listenAddr) { $listenAddr = '127.0.0.1:10828' }
+        if (-not $adminAddr) { $adminAddr = '127.0.0.1:10829' }
+        $listen = Get-LocalEndpoint $listenAddr
+        $configuredAdmin = Get-LocalEndpoint $adminAddr
+        $admin = if ($script:RequestedAdminUrl) { Get-LocalEndpoint $script:RequestedAdminUrl } else { $configuredAdmin }
+        if ($listen.Port -eq $admin.Port) { throw 'Overlapping endpoints' }
+        $script:ListenPort = $listen.Port
+        $script:ListenAddress = $listen.Address
+        $script:ProxyUrl = $listen.Url
+        $script:AdminPort = $admin.Port
+        $script:AdminAddress = $admin.Address
+        $script:AdminUrl = $admin.Url
+        $uAddr = ([string](Get-PropValue $cfg 'upstream_socks5' '')).Trim()
         $dirFlag = [bool](Get-PropValue $cfg 'direct_relay' $false)
+        $script:UpstreamAddress = '127.0.0.1'
+        $script:UpstreamPort = 10808
+        $script:UpstreamIsDirect = $false
         if ($uAddr -match '^(?i)direct$' -or ($uAddr -eq '' -and $dirFlag)) {
             $script:UpstreamIsDirect = $true
             $script:UpstreamPort = 0
         } elseif ($uAddr -match ':(\d+)$') {
-            $script:UpstreamIsDirect = $false
             $script:UpstreamPort = [int]$Matches[1]
+            try { $script:UpstreamAddress = (Get-LocalEndpoint $uAddr).Address } catch { $script:UpstreamAddress = '' }
         }
-    } catch {}
+        $script:ConfigMatches = $cfg -is [pscustomobject] -and $admin.Url -eq $configuredAdmin.Url
+        $script:EndpointsValid = $true
+    } catch {
+        Add-MonitorEvent '未能确认配置或本机监听地址，已禁止自动启动及控制' 'WARN'
+    }
 }
 
 function Enable-ConsoleVirtualTerminal {
@@ -504,16 +543,33 @@ function Get-ReqDedupKey {
     return "$t|$p|$rawB|$wireB|$elMs|$via"
 }
 
+function Reset-ClientSession {
+    $script:ReqHistory.Clear()
+    $script:SeenReqKeys.Clear()
+    $script:DetailScrollOffset = 0
+    $script:LastStats = $null
+    $script:LastClientStartedAt = ''
+    $script:LastClientUptime = -1
+    $script:LastClientId = 0
+    $script:LastVpsChecks = @()
+    $script:LastVpsTime = ''
+}
+
 function Update-RequestHistory {
     param([object]$Stats)
     if ($null -eq $Stats) { return }
+    $startedAt = [string](Get-PropValue $Stats 'started_at' '')
     $up = [int64](Get-PropValue $Stats 'uptime_sec' -1)
-    if ($up -ge 0 -and $script:LastClientUptime -ge 0 -and $up -lt $script:LastClientUptime) {
-        $script:RelayHealthSupported = $null
+    $clientId = [int](Get-PropValue $script:ClientState 'Id' 0)
+    $hasStartTimes = $startedAt -and $script:LastClientStartedAt
+    if (($clientId -and $script:LastClientId -and $clientId -ne $script:LastClientId) -or
+        ($hasStartTimes -and $startedAt -cne $script:LastClientStartedAt) -or
+        (-not $hasStartTimes -and $up -ge 0 -and $up -lt $script:LastClientUptime)) {
+        Reset-ClientSession
     }
-    if ($up -ge 0) {
-        $script:LastClientUptime = $up
-    }
+    if ($startedAt) { $script:LastClientStartedAt = $startedAt }
+    if ($up -ge 0) { $script:LastClientUptime = $up }
+    if ($clientId) { $script:LastClientId = $clientId }
 
     $recent = Get-PropValue $Stats 'recent' $null
     if ($null -eq $recent) { return }
@@ -535,6 +591,33 @@ function Update-RequestHistory {
     }
 }
 
+function Format-WarmSummary {
+    param([object]$Stats)
+    $warmCount = Get-PropValue $Stats 'warm_requests'
+    $warmPercent = Get-PropValue $Stats 'warm_saved_percent'
+    if ($null -eq $warmCount) {
+        $warmCount = 0
+        $rawSum = 0.0
+        $wireSum = 0.0
+        foreach ($record in $script:ReqHistory) {
+            if ([int](Get-PropValue $record 'reused_chunks' 0) -gt 0) {
+                $warmCount++
+                $rawSum += [double](Get-PropValue $record 'raw_bytes' 0)
+                $wireSum += [double](Get-PropValue $record 'wire_bytes' 0)
+            }
+        }
+    } else {
+        $rawSum = [double](Get-PropValue $Stats 'warm_raw_bytes' 0)
+        $wireSum = Get-PropValue $Stats 'warm_wire_bytes'
+    }
+    if ([int64]$warmCount -le 0) { return '--(0)' }
+    if ($null -eq $warmPercent) {
+        if ($rawSum -le 0 -or $null -eq $wireSum) { return "--($warmCount)" }
+        $warmPercent = [math]::Max(0.0, ($rawSum - $wireSum) * 100.0 / $rawSum)
+    }
+    return ("均省{0:N1}%({1})" -f [double]$warmPercent, $warmCount)
+}
+
 function Invoke-DetachedProcess {
     param(
         [Parameter(Mandatory = $true)][string]$CommandLine,
@@ -552,90 +635,188 @@ function Invoke-DetachedProcess {
     return 0
 }
 
-function Get-MonitorStats {
+function Get-MonitorMutexName {
+    param([string]$Directory)
+    $profilePath = [IO.Path]::GetFullPath($Directory).TrimEnd('\').ToUpperInvariant()
+    $digest = [Security.Cryptography.SHA256]::Create()
     try {
-        $st = Invoke-RestMethod -Uri "$AdminUrl/stats?limit=200" -TimeoutSec 2
-        if ($st) {
-            Update-RequestHistory -Stats $st
-        }
-        return $st
-    } catch {
-        return $null
+        $hash = $digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($profilePath))
+        return 'Local\TokZipMonitorLock-' + [BitConverter]::ToString($hash).Replace('-', '')
+    } finally {
+        $digest.Dispose()
     }
 }
 
+function Get-ClientPathArgument {
+    param([string]$CommandLine, [string]$Name, [string]$Fallback)
+    $flags = [regex]::Matches($CommandLine, '(?:^|\s)"?--?' + $Name + '(?=\s|=|"|$)')
+    if ($flags.Count -eq 0) { return $Fallback }
+    $values = [regex]::Matches($CommandLine, '(?:^|\s)--?' + $Name + '(?:=|\s+)(?:"([^"]+)"|([^\s"]+))(?=\s|$)')
+    if ($flags.Count -ne 1 -or $values.Count -ne 1) { throw 'Ambiguous argument' }
+    $path = $values[0].Groups[1].Value + $values[0].Groups[2].Value
+    if ($path -notmatch '^[A-Za-z]:[\\/]') { throw 'Relative path' }
+    $fullPath = [IO.Path]::GetFullPath($path)
+    if ($fullPath.Length -gt 3) { $fullPath = $fullPath.TrimEnd('\') }
+    return $fullPath
+}
+
+function Get-ClientProfile {
+    param([object]$Client)
+    if ([string]::IsNullOrWhiteSpace($Client.CommandLine) -or $Client.CommandLine -match '(?:^|\s)"?--"?(?:\s|$)' -or
+        $Client.ExecutablePath -notmatch '^[A-Za-z]:[\\/]' -or
+        [IO.Path]::GetFileName($Client.ExecutablePath) -ne $Client.Name) { return $null }
+    $exeDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Client.ExecutablePath))
+    switch ($Client.Name) {
+        'tokzip-client.exe' { $defaultDir = $DefaultDataDir }
+        'agy-wan-client.exe' { $defaultDir = Join-Path $env:LOCALAPPDATA 'agy-wan-accel' }
+        default { return $null }
+    }
+    $runtimeDir = Get-ClientPathArgument $Client.CommandLine 'data-dir' ''
+    $defaultConfig = if ($runtimeDir -and $Client.Name -eq 'tokzip-client.exe') {
+        Join-Path $runtimeDir 'config.json'
+    } elseif ($exeDir -eq $defaultDir) {
+        Join-Path $defaultDir 'config.json'
+    } else { '' }
+    $config = Get-ClientPathArgument $Client.CommandLine 'config' $defaultConfig
+    if (-not $config) { return $null }
+    return [pscustomobject]@{ ExeDir = $exeDir; Config = $config; RuntimeDir = $runtimeDir }
+}
+
+function Get-TokZipClientState {
+    $state = [pscustomobject]@{ Status = 'Blocked'; Id = 0; Legacy = $false; Reason = '无法确认本机配置或端口归属' }
+    if (-not $script:EndpointsValid) { return $state }
+    try {
+        $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {
+            $_.LocalPort -in $script:ListenPort,$script:AdminPort
+        })
+        $clients = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='tokzip-client.exe' OR Name='agy-wan-client.exe'" -ErrorAction Stop)
+        if ($listeners.Count -eq 0) {
+            foreach ($client in $clients) {
+                $profileInfo = Get-ClientProfile $client
+                if (-not $profileInfo -or $profileInfo.ExeDir -eq $DataDir -or $profileInfo.RuntimeDir -eq $DataDir -or
+                    $profileInfo.Config -eq $ClientCfg -or [IO.Path]::GetDirectoryName($profileInfo.Config) -eq $DataDir) {
+                    $state.Reason = '已有客户端进程，未确认所选实例空闲，请手动核实'
+                    return $state
+                }
+            }
+            if ($script:ConfigMatches) {
+                $state.Status = 'Idle'
+                $state.Reason = '所选端口尚未监听'
+            }
+            return $state
+        }
+        $state.Reason = '双端口占用或归属冲突，请手动核实'
+        $proxy = @($listeners | Where-Object { $_.LocalPort -eq $script:ListenPort -and $_.LocalAddress -eq $script:ListenAddress })
+        $admin = @($listeners | Where-Object { $_.LocalPort -eq $script:AdminPort -and $_.LocalAddress -eq $script:AdminAddress })
+        if ($listeners.Count -ne 2 -or $proxy.Count -ne 1 -or $admin.Count -ne 1 -or
+            $proxy[0].OwningProcess -ne $admin[0].OwningProcess) { return $state }
+        $owners = @($clients | Where-Object { $_.ProcessId -eq $admin[0].OwningProcess })
+        if ($owners.Count -ne 1) { return $state }
+        $owner = $owners[0]
+        $isLegacy = $LegacyAgy -and $owner.Name -eq 'agy-wan-client.exe' -and $owner.ExecutablePath -eq (Join-Path $DataDir 'agy-wan-client.exe')
+        if (-not $isLegacy -and ($owner.Name -ne 'tokzip-client.exe' -or $owner.ExecutablePath -ne $ClientExe)) {
+            $state.Reason = '监听者并非所选 TokZip，请手动核实'
+            return $state
+        }
+        $state.Id = [int]$owner.ProcessId
+        if (-not $isLegacy) { $state.Status = 'ReadOnly' }
+        $state.Reason = '未确认配置、运行目录或管理地址，请手动核实'
+        try { $profileInfo = Get-ClientProfile $owner } catch { return $state }
+        if (-not $script:ConfigMatches -or -not $profileInfo -or $profileInfo.Config -ne $ClientCfg) { return $state }
+        $requiresRuntimeDir = -not $isLegacy -and $DataDir -ne $DefaultDataDir
+        if (($requiresRuntimeDir -or $profileInfo.RuntimeDir) -and $profileInfo.RuntimeDir -ne $DataDir) {
+            $state.Reason = '未确认匹配的 -data-dir，请手动核实运行目录'
+            return $state
+        }
+        $state.Legacy = $isLegacy
+        $state.Status = 'Ready'
+        $state.Reason = ''
+    } catch {
+        $state.Status = 'Blocked'
+    }
+    return $state
+}
+
+function Get-MonitorStats {
+    $script:ClientState = Get-TokZipClientState
+    $script:LastStats = $null
+    if ($script:ClientState.Status -in 'Ready','ReadOnly') {
+        try {
+            $stats = Invoke-RestMethod -Uri "$AdminUrl/stats?limit=200" -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+            if ($stats.effective_mode -and $null -ne $stats.total_requests) {
+                Update-RequestHistory -Stats $stats
+                $script:LastStats = $stats
+                return $stats
+            }
+        } catch {}
+        $script:ClientState.Status = 'ReadOnly'
+        $script:ClientState.Reason = '未获得有效统计，请刷新后重试'
+    }
+    Reset-ClientSession
+    return $null
+}
+
+function Test-TokZipControl {
+    if ($Once -or -not $script:LastStats -or $script:ClientState.Status -ne 'Ready') { return $false }
+    $current = Get-TokZipClientState
+    return ($current.Status -eq 'Ready' -and $current.Id -eq $script:ClientState.Id -and $current.Legacy -eq $script:ClientState.Legacy)
+}
+
 function Ensure-TokZipClientOnline {
-    $st = Get-MonitorStats
-    $runningProcs = @(Get-Process -Name 'tokzip-client' -ErrorAction SilentlyContinue)
-    if ($st) {
-        $p = $runningProcs | Select-Object -First 1
-        $pidTxt = if ($p) { "PID $($p.Id)" } else { "端口 $($script:ListenPort)" }
-        Add-MonitorEvent "TokZip 客户端已在运行 ($pidTxt)" 'OK'
+    $stats = Get-MonitorStats
+    if ($stats -and $script:ClientState.Status -eq 'Ready') {
+        $clientLabel = if ($script:ClientState.Legacy) { 'AGY 旧版兼容' } else { 'TokZip' }
+        Add-MonitorEvent "$clientLabel 客户端已在运行 (PID $($script:ClientState.Id))" 'OK'
         return $true
     }
-    if ($runningProcs.Count -gt 0) {
-        $waitDeadline = (Get-Date).AddSeconds(2)
-        while ((Get-Date) -lt $waitDeadline) {
-            Start-Sleep -Milliseconds 200
-            if (Get-MonitorStats) {
-                $pidTxt = "PID $($runningProcs[0].Id)"
-                Add-MonitorEvent "TokZip 客户端已在运行 ($pidTxt)" 'OK'
-                return $true
-            }
-        }
-        Add-MonitorEvent ("tokzip-client 进程已运行 (PID {0}) 但管理端口暂未响应" -f $runningProcs[0].Id) 'WARN'
+    if ($Once -or $NoAutoStart -or $script:ClientState.Status -ne 'Idle') {
+        Add-MonitorEvent "只读：$($script:ClientState.Reason)" 'WARN'
         return $false
     }
-
-    if (Test-Path -LiteralPath $NewClientExe) {
-        try {
-            if (Test-Path -LiteralPath $ClientExe) {
-                [System.IO.File]::Replace($NewClientExe, $ClientExe, $BakClientExe, $true)
-            } else {
-                [System.IO.File]::Move($NewClientExe, $ClientExe)
-            }
-            Add-MonitorEvent '已将暂存新版 tokzip-client.new.exe 升级替换为主程序' 'OK'
-        } catch {
-            Add-MonitorEvent ("替换新版 tokzip-client.new.exe 失败: {0}" -f $_.Exception.Message) 'WARN'
-        }
-    }
-
     if (-not (Test-Path -LiteralPath $ClientExe) -or -not (Test-Path -LiteralPath $ClientCfg)) {
         Add-MonitorEvent "找不到 tokzip-client.exe 或 config.json ($DataDir)" 'ERR'
         return $false
     }
-    $cmdLine = "`"$ClientExe`" -config `"$ClientCfg`""
-    $spawnPid = Invoke-DetachedProcess -CommandLine $cmdLine -WorkingDirectory $DataDir
-    if ($spawnPid -eq 0) {
-        Start-Process -FilePath $ClientExe -ArgumentList "-config `"$ClientCfg`"" -WorkingDirectory $DataDir -WindowStyle Hidden
+    if ((Get-TokZipClientState).Status -ne 'Idle') {
+        Add-MonitorEvent '端口归属已变化，已取消启动，请手动核实' 'WARN'
+        return $false
+    }
+    $clientLog = if ($DataDir -ne $DefaultDataDir) { 'tokzip-client.log' } else { 'client.log' }
+    try {
+        $clientArgs = '-config "{0}"' -f $ClientCfg
+        if ($DataDir -ne $DefaultDataDir) { $clientArgs += ' -data-dir "{0}"' -f ($DataDir -replace '(\\+)$', '$1$1') }
+        $cmdLine = '"{0}" {1}' -f $ClientExe, $clientArgs
+        $spawnPid = Invoke-DetachedProcess -CommandLine $cmdLine -WorkingDirectory $DataDir
+        if ($spawnPid -eq 0) {
+            if ((Get-TokZipClientState).Status -ne 'Idle') { throw 'Port in use' }
+            $child = Start-Process -FilePath $ClientExe -ArgumentList $clientArgs -WorkingDirectory $DataDir -WindowStyle Hidden -PassThru -ErrorAction Stop
+            $spawnPid = $child.Id
+        }
+    } catch {
+        Add-MonitorEvent "未能启动所选 TokZip 客户端，请检查 $clientLog" 'ERR'
+        return $false
     }
     $deadline = (Get-Date).AddSeconds(4)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 200
-        if (Get-MonitorStats) {
-            $p = Get-Process -Name 'tokzip-client' -ErrorAction SilentlyContinue | Select-Object -First 1
-            $pidTxt = if ($p) { "PID $($p.Id)" } else { "端口 $($script:ListenPort)" }
-            Add-MonitorEvent "已按需拉起 TokZip 客户端 ($pidTxt)" 'OK'
+        if ((Get-MonitorStats) -and $script:ClientState.Status -eq 'Ready' -and -not $script:ClientState.Legacy -and $script:ClientState.Id -eq $spawnPid) {
+            Add-MonitorEvent "已按需拉起 TokZip 客户端 (PID $spawnPid)" 'OK'
             return $true
         }
     }
-    Add-MonitorEvent '拉起 tokzip-client 超时，请检查 client.log' 'ERR'
+    Add-MonitorEvent "拉起 tokzip-client 超时，请检查 $clientLog" 'ERR'
     return $false
 }
 
 function Get-ClientProxyStatus {
-    $procNames = @('language_server')
+    if ($MonitorOnly) {
+        return [pscustomobject]@{ Running = $false; OnListen = 0; OnUpstream = 0; ShortText = '仅监控'; Color = 'Gray' }
+    }
     if ($TargetExe) {
         $baseName = [System.IO.Path]::GetFileNameWithoutExtension($TargetExe)
-        if ($baseName -and ($procNames -notcontains $baseName)) {
-            $procNames += $baseName
-        }
-    }
-
-    $tracked = @()
-    foreach ($pn in $procNames) {
-        $found = @(Get-Process -Name $pn -ErrorAction SilentlyContinue)
-        if ($found.Count -gt 0) { $tracked += $found }
+        $tracked = @(Get-Process -Name $baseName -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $TargetExe })
+    } else {
+        $tracked = @(Get-Process -Name 'language_server','language_server_windows_x64','language_server_windows_arm64' -ErrorAction SilentlyContinue)
     }
 
     if ($tracked.Count -eq 0) {
@@ -649,11 +830,21 @@ function Get-ClientProxyStatus {
     }
 
     $pids = @($tracked | ForEach-Object { $_.Id } | Select-Object -Unique)
-    $conns = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $pids -contains $_.OwningProcess })
-    $cListen = @($conns | Where-Object { $_.RemotePort -eq $script:ListenPort }).Count
-    $cUpstream = if ($script:UpstreamPort -gt 0 -and $script:UpstreamPort -ne $script:ListenPort) {
-        @($conns | Where-Object { $_.RemotePort -eq $script:UpstreamPort }).Count
-    } else { 0 }
+    $cListen = 0
+    $cUpstream = 0
+    try {
+        $conns = @(Get-NetTCPConnection -State Established -ErrorAction Stop | Where-Object { $pids -contains $_.OwningProcess })
+        foreach ($connection in $conns) {
+            $peer = $connection.RemoteAddress -replace '^::ffff:', ''
+            if ($connection.RemotePort -eq $script:ListenPort -and $peer -eq $script:ListenAddress) {
+                $cListen++
+            } elseif ($script:UpstreamAddress -and $connection.RemotePort -eq $script:UpstreamPort -and $peer -eq $script:UpstreamAddress) {
+                $cUpstream++
+            }
+        }
+    } catch {
+        return [pscustomobject]@{ Running = $true; OnListen = 0; OnUpstream = 0; ShortText = '无法核实连接'; Color = 'Yellow' }
+    }
 
     if ($cListen -gt 0 -and $cUpstream -eq 0) {
         return [pscustomobject]@{
@@ -715,11 +906,13 @@ function Convert-RelayHealthItem {
 }
 
 function Invoke-RelayHealthProbe {
-    param([switch]$QuietOnUnsupported)
-
+    if (-not (Test-TokZipControl)) {
+        Add-MonitorEvent '未确认所选实例，只读模式不执行中继体检' 'WARN'
+        return
+    }
     $endpointItems = $null
     try {
-        $rh = Invoke-RestMethod -Uri "$AdminUrl/relay-health" -TimeoutSec 6 -ErrorAction Stop
+        $rh = Invoke-RestMethod -Uri "$AdminUrl/relay-health" -TimeoutSec 6 -MaximumRedirection 0 -ErrorAction Stop
         if ($rh) {
             if ($rh -is [System.Array]) {
                 $endpointItems = @($rh)
@@ -732,15 +925,6 @@ function Invoke-RelayHealthProbe {
             }
         }
     } catch {
-        $statusCode = 0
-        try {
-            if ($_.Exception.Response) {
-                $statusCode = [int]$_.Exception.Response.StatusCode
-            }
-        } catch {}
-        if ($statusCode -eq 404) {
-            $script:RelayHealthSupported = $false
-        }
         $endpointItems = $null
     }
 
@@ -749,73 +933,15 @@ function Invoke-RelayHealthProbe {
         foreach ($it in $endpointItems) {
             $parsed += (Convert-RelayHealthItem -Item $it)
         }
-        $script:RelayHealthSupported = $true
         $script:LastVpsChecks = $parsed
         $script:LastVpsTime   = Get-Date -Format 'HH:mm:ss'
-        if (-not $QuietOnUnsupported) {
-            Add-MonitorEvent "已完成中继缓存体检 ($($parsed.Count) 节点)" 'OK'
-        }
+        Add-MonitorEvent "已完成中继缓存体检 ($($parsed.Count) 节点)" 'OK'
         return
     }
 
-    if ($QuietOnUnsupported) { return }
-
-    if (-not (Test-Path -LiteralPath $ClientCfg)) {
-        Add-MonitorEvent '未找到 config.json，无法体检中继' 'ERR'
-        return
-    }
-    $cfg = Get-Content -LiteralPath $ClientCfg -Raw -Encoding UTF8 | ConvertFrom-Json
-    $targets = @()
-    if ($cfg.relays -and $cfg.relays.Count -gt 0) {
-        $targets = @($cfg.relays)
-    } elseif ($cfg.relay_url) {
-        $targets = @([pscustomobject]@{
-            name         = 'default'
-            relay_url    = $cfg.relay_url
-            relay_psk    = $cfg.relay_psk
-            direct_relay = [bool](Get-PropValue $cfg 'direct_relay' $false)
-        })
-    }
-    $upstreamSocks = [string](Get-PropValue $cfg 'upstream_socks5' '')
-    $globalDirect = [bool](Get-PropValue $cfg 'direct_relay' $false)
-    $results = @()
-    foreach ($rel in $targets) {
-        $hzUrl = ([string]$rel.relay_url -replace '/v1/relay$', '/healthz')
-        $relDirect = $globalDirect -or [bool](Get-PropValue $rel 'direct_relay' $false)
-        $curlArgs = @('-sS', '-k', '--max-time', '10')
-        if (-not $relDirect -and $upstreamSocks -and ($upstreamSocks -notmatch '^(?i)direct$')) {
-            $curlArgs += @('--socks5-hostname', $upstreamSocks)
-        }
-        $curlArgs += @('-H', "X-Relay-Auth: $($rel.relay_psk)", $hzUrl)
-        try {
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $raw = & curl.exe @curlArgs 2>&1
-            $sw.Stop()
-            if ($LASTEXITCODE -eq 0 -and $raw) {
-                $j = ($raw | Out-String) | ConvertFrom-Json
-                $results += [pscustomobject]@{
-                    Name          = [string]$rel.name
-                    Ok            = [bool](Get-PropValue $j 'ok' $false)
-                    CacheMB       = [math]::Round(([double](Get-PropValue $j 'cache_bytes' 0) / 1048576.0), 2)
-                    Chunks        = [int](Get-PropValue $j 'cache_chunks' 0)
-                    Missing428    = [int](Get-PropValue $j 'missing_reqs' 0)
-                    Reqs          = [int](Get-PropValue $j 'reqs' 0)
-                    RawMB         = [math]::Round(([double](Get-PropValue $j 'raw_bytes' 0) / 1048576.0), 2)
-                    WireMB        = [math]::Round(([double](Get-PropValue $j 'wire_bytes' 0) / 1048576.0), 2)
-                    RecipesCached = [int](Get-PropValue $j 'recipes_cached' 0)
-                    LatencyMs     = [int64]$sw.ElapsedMilliseconds
-                    Err           = ''
-                }
-            } else {
-                $results += [pscustomobject]@{ Name = [string]$rel.name; Ok = $false; Err = '请求失败/超时' }
-            }
-        } catch {
-            $results += [pscustomobject]@{ Name = [string]$rel.name; Ok = $false; Err = '解析失败' }
-        }
-    }
-    $script:LastVpsChecks = $results
-    $script:LastVpsTime   = Get-Date -Format 'HH:mm:ss'
-    Add-MonitorEvent "已完成中继缓存体检 ($($results.Count) 节点)" 'OK'
+    $script:LastVpsChecks = @()
+    $script:LastVpsTime = ''
+    Add-MonitorEvent '客户端未返回中继体检结果，请检查客户端版本或连接' 'WARN'
 }
 
 function Set-CursorVisibleSafe {
@@ -832,28 +958,45 @@ function Reset-MonitorViewport {
 }
 
 function Invoke-OpenWebDashboardHotkey {
+    if (-not (Test-TokZipControl)) {
+        Add-MonitorEvent '未确认所选实例，已取消打开看板' 'WARN'
+        return $false
+    }
     $ok200 = $false
     try {
-        $resp = Invoke-WebRequest -Uri "$AdminUrl/" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        $resp = Invoke-WebRequest -Uri "$AdminUrl/" -Method Head -UseBasicParsing -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
         if ($resp -and [int]$resp.StatusCode -eq 200) {
             $ok200 = $true
         }
     } catch {
         $ok200 = $false
     }
-    if ($ok200) {
+    if ($ok200 -and (Test-TokZipControl)) {
         try {
             Start-Process "$AdminUrl/"
             Add-MonitorEvent "已在默认浏览器打开 Web 看板 ($AdminUrl/)" 'OK'
+            return $true
         } catch {
             Add-MonitorEvent ("打开浏览器失败: {0}" -f $_.Exception.Message) 'WARN'
         }
     } else {
         Add-MonitorEvent "Web 看板暂不可用，请确认 tokzip-client 已启动 ($AdminUrl/)" 'INFO'
     }
+    return $false
+}
+
+function Open-MonitorDashboard {
+    if ($Once) { return $false }
+    if (-not (Ensure-TokZipClientOnline)) { return $false }
+    return (Invoke-OpenWebDashboardHotkey)
 }
 
 function Invoke-LaunchTargetHotkey {
+    if ($MonitorOnly) { return }
+    if (-not (Test-TokZipControl)) {
+        Add-MonitorEvent '未确认所选实例，已取消启动，请手动核实' 'WARN'
+        return
+    }
     $desk = Get-ClientProxyStatus
     if ($desk.Running -and $desk.OnUpstream -gt 0 -and $desk.OnListen -eq 0) {
         Reset-MonitorViewport
@@ -873,24 +1016,69 @@ function Invoke-LaunchTargetHotkey {
         Add-MonitorEvent "未找到启动器 tokzip-launch.exe ($DataDir)" 'ERR'
         return
     }
+    $launchArgs = '--no-start --fallback-proxy= --client-dir "{0}" --proxy "{1}"' -f ($DataDir -replace '(\\+)$', '$1$1'), $script:ProxyUrl
+    $targetLabel = 'Antigravity'
+    $workDir = $DataDir
     if ($TargetExe) {
         if (-not (Test-Path -LiteralPath $TargetExe)) {
             Add-MonitorEvent "未找到指定的目标程序: $TargetExe" 'ERR'
             return
         }
-        $cmdLine = "`"$LaunchExe`" --exec `"$TargetExe`""
+        $launchArgs += ' --exec "{0}"' -f $TargetExe
         $workDir = Split-Path -Parent $TargetExe
         if (-not $workDir) { $workDir = $DataDir }
-        $null = Invoke-DetachedProcess -CommandLine $cmdLine -WorkingDirectory $workDir
         $targetLabel = [System.IO.Path]::GetFileName($TargetExe)
-        Add-MonitorEvent "已通过 tokzip-launch.exe 启动 $targetLabel" 'OK'
+    }
+    if (-not (Test-TokZipControl)) {
+        Add-MonitorEvent '监听实例已变化，已取消启动，请刷新后重试' 'WARN'
+        return
+    }
+    $launcher = $null
+    try {
+        $launcher = Start-Process -FilePath $LaunchExe -ArgumentList $launchArgs -WorkingDirectory $workDir -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if (-not $launcher.WaitForExit(6000)) {
+            Add-MonitorEvent '启动器未及时返回，请手动核实，不要重复启动' 'WARN'
+        } elseif ($null -eq $launcher.ExitCode -or $launcher.ExitCode -ne 0) {
+            Add-MonitorEvent "启动器未确认启动 $targetLabel (退出码 $($launcher.ExitCode))" 'ERR'
+        } else {
+            Add-MonitorEvent "启动器已提交 $targetLabel 启动请求，请核实连接状态" 'INFO'
+        }
+    } catch {
+        Add-MonitorEvent "启动器调用失败，未确认启动 $targetLabel" 'ERR'
+    } finally {
+        if ($launcher) { $launcher.Dispose() }
+    }
+}
+
+function Set-MonitorMode {
+    param([ValidateSet('auto','broadband-dedup','satellite','metered','bypass','satellite-lossless')][string]$TargetMode)
+    $previousId = $script:LastClientId
+    $previousStart = $script:LastClientStartedAt
+    if (-not (Test-TokZipControl) -or -not (Get-MonitorStats) -or $previousId -ne $script:LastClientId -or
+        $previousStart -cne $script:LastClientStartedAt -or -not (Test-TokZipControl)) {
+        Add-MonitorEvent '未确认所选实例或客户端已变化，已取消切换' 'WARN'
+        return
+    }
+    try {
+        $null = Invoke-RestMethod -Uri "$AdminUrl/mode?set=$TargetMode" -Method Post -TimeoutSec 4 -MaximumRedirection 0 -ErrorAction Stop
+    } catch {
+        Add-MonitorEvent '未收到模式变更确认，请刷新查看实际状态' 'WARN'
+        return
+    }
+    $stats = Get-MonitorStats
+    if ($stats -and $script:ClientState.Status -eq 'Ready' -and $previousId -eq $script:LastClientId -and
+        $previousStart -ceq $script:LastClientStartedAt -and $stats.mode.override -eq $TargetMode) {
+        Add-MonitorEvent "已设置 $TargetMode，实际模式 $($stats.effective_mode)" 'OK'
     } else {
-        $null = Invoke-DetachedProcess -CommandLine "`"$LaunchExe`"" -WorkingDirectory $DataDir
-        Add-MonitorEvent "已通过 tokzip-launch.exe 带 $($script:ListenPort) 启动默认客户端" 'OK'
+        Add-MonitorEvent '未能核实模式变更，请刷新查看实际状态' 'WARN'
     }
 }
 
 function Invoke-SwitchModeHotkey {
+    if (-not (Test-TokZipControl)) {
+        Add-MonitorEvent '未确认所选实例，当前只读' 'WARN'
+        return
+    }
     Reset-MonitorViewport
     Set-CursorVisibleSafe -Visible $true
     Write-Host ""
@@ -918,26 +1106,16 @@ function Invoke-SwitchModeHotkey {
         Add-MonitorEvent '已取消模式切换' 'INFO'
         return
     }
-    $targetMode = $map[$ch]
-    try {
-        $res = Invoke-RestMethod -Uri "$AdminUrl/mode?set=$targetMode" -Method Post -TimeoutSec 4
-        Add-MonitorEvent "模式已切换为 $($res.effective_mode) (override=$($res.override))" 'OK'
-    } catch {
-        Add-MonitorEvent '切换模式失败: tokzip-client 未响应' 'ERR'
-    }
+    Set-MonitorMode $map[$ch]
 }
 
 function Invoke-GracefulExitMenu {
-    $desk = Get-ClientProxyStatus
     Reset-MonitorViewport
     Set-CursorVisibleSafe -Visible $true
     Write-Host ""
     Write-Host "=== 退出 TokZip 监控台确认 ===" -ForegroundColor Cyan
-    if ($desk.OnListen -gt 0) {
-        Write-Host ("  注意：当前客户端仍有 {0} 条连接正在走 {1}，停止后台代理会中断运行中的请求！" -f $desk.OnListen, $script:ListenPort) -ForegroundColor Yellow
-    }
-    Write-Host "  [1] 仅关监控台窗口，保留 tokzip-client 在后台继续运行（推荐）" -ForegroundColor Green
-    Write-Host "  [2] 一并停止后台 tokzip-client 进程并退出" -ForegroundColor Yellow
+    Write-Host "  [1/回车] 仅退出监控台，不改变后台进程" -ForegroundColor Green
+    Write-Host "  如需停止客户端，请手动确认进程及配置归属后操作。" -ForegroundColor Yellow
     Write-Host "  [0] 取消并返回监控" -ForegroundColor Gray
     while ($true) {
         $k = [Console]::ReadKey($true)
@@ -948,9 +1126,6 @@ function Invoke-GracefulExitMenu {
         }
         if ($k.KeyChar -eq '1' -or $k.Key -eq [ConsoleKey]::Enter) {
             return 'keep'
-        }
-        if ($k.KeyChar -eq '2') {
-            return 'stop'
         }
     }
 }
@@ -1046,20 +1221,10 @@ function Render-MonitorDashboard {
         $st = $script:LastStats
     } else {
         $st = Get-MonitorStats
-        if ($st) { $script:LastStats = $st }
     }
 
-    if (-not $isPlainMode -and -not $script:Paused -and $st) {
-        if ($script:RelayHealthSupported -ne $false) {
-            if (((Get-Date) - $script:LastRelayHealthAutoAt).TotalSeconds -ge 30) {
-                $script:LastRelayHealthAutoAt = Get-Date
-                Invoke-RelayHealthProbe -QuietOnUnsupported
-            }
-        }
-    }
-
-    $clientProc = Get-Process -Name 'tokzip-client' -ErrorAction SilentlyContinue | Select-Object -First 1
-    $desk = Get-ClientProxyStatus
+    $canControl = $st -and $script:ClientState.Status -eq 'Ready'
+    $desk = if ($canControl -or $MonitorOnly) { Get-ClientProxyStatus } else { [pscustomobject]@{ ShortText = '未核实'; Color = 'Yellow' } }
 
     $runTag = if ($script:Paused) { '[已暂停-按空格恢复]' } else { '[运行中]' }
     $runColor = if ($script:Paused) { 'Yellow' } else { 'Green' }
@@ -1067,8 +1232,9 @@ function Render-MonitorDashboard {
     $filterTag = if ($script:FilterMode -eq 'all') { '[全部]' } else { '[仅推理]' }
 
     $topLines = New-Object System.Collections.Generic.List[object]
+    $title = if ($script:ClientState.Legacy) { '[TokZip 旧版兼容] ' } else { '[TokZip 监控台] ' }
     $topLines.Add((New-SegmentedLine -Segments @(
-        [pscustomobject]@{ Text = '[TokZip 监控台] '; Color = 'Cyan' },
+        [pscustomobject]@{ Text = $title; Color = 'Cyan' },
         [pscustomobject]@{ Text = ("{0} ({1}s) | " -f $nowStr, $TickSeconds); Color = 'Gray' },
         [pscustomobject]@{ Text = $runTag; Color = $runColor },
         [pscustomobject]@{ Text = " | 视图:$viewTag | 过滤:$filterTag"; Color = 'White' }
@@ -1077,10 +1243,10 @@ function Render-MonitorDashboard {
     $sepWidth = [math]::Min(88, $maxLineCols)
     $topLines.Add((New-DisplayLine -Text ('=' * $sepWidth) -Color 'DarkCyan'))
 
-    $tunnelSeg = if ($st -and $clientProc) {
-        [pscustomobject]@{ Text = ("在线(PID {0})" -f $clientProc.Id); Color = 'Green' }
-    } elseif ($st) {
-        [pscustomobject]@{ Text = ("在线(:{0})" -f $script:ListenPort); Color = 'Green' }
+    $tunnelSeg = if ($canControl) {
+        [pscustomobject]@{ Text = ("在线(PID {0})" -f $script:ClientState.Id); Color = 'Green' }
+    } elseif ($script:ClientState.Status -ne 'Idle') {
+        [pscustomobject]@{ Text = '只读'; Color = 'Yellow' }
     } else {
         [pscustomobject]@{ Text = '离线(按R重试)'; Color = 'Red' }
     }
@@ -1092,6 +1258,9 @@ function Render-MonitorDashboard {
         [pscustomobject]@{ Text = $desk.ShortText; Color = $desk.Color },
         [pscustomobject]@{ Text = " | 上游: $upModeTxt"; Color = 'Gray' }
     )))
+    if (-not $canControl) {
+        $topLines.Add((New-DisplayLine -Text ("  只读：{0}" -f $script:ClientState.Reason) -Color 'Yellow'))
+    }
 
     if ($st) {
         $effMode = [string](Get-PropValue $st 'effective_mode' '')
@@ -1132,7 +1301,9 @@ function Render-MonitorDashboard {
     $footerLines = New-Object System.Collections.Generic.List[object]
     $footerLines.Add((New-DisplayLine -Text ('-' * $sepWidth) -Color 'DarkCyan'))
     $footerLines.Add((New-DisplayLine -Text '  [Space/P]暂停 [D]总览/明细 [F]仅推理/全部 [上下/JK/Pg]翻页 [W]网页看板' -Color 'White'))
-    $footerLines.Add((New-DisplayLine -Text '  [A]启动客户端 [H]中继体检 [M]切模式 [R]刷新 [Q]退出' -Color 'White'))
+    $controls = if (-not $canControl) { '实例未就绪，启动与控制已禁用' } elseif ($MonitorOnly) { '[H]中继体检 [M]切模式' } else { '[A]启动客户端 [H]中继体检 [M]切模式' }
+    $footerLines.Add((New-DisplayLine -Text "  $controls [R]刷新 [Q]仅退出监控" -Color 'White'))
+    if ($Once) { $footerLines.Clear() }
 
     $middleBudget = [math]::Max(0, $maxLines - $topLines.Count - $footerLines.Count)
     $middleLines = New-Object System.Collections.Generic.List[object]
@@ -1189,24 +1360,7 @@ function Render-MonitorDashboard {
             $pct       = [math]::Round([double](Get-PropValue $st 'saved_percent' 0), 1)
             $ampTxt    = if ($rawB -gt 0 -and $wireB -gt 0) { "{0:N1}x" -f ($rawB / $wireB) } else { '-' }
 
-            $warmReqs  = [int64](Get-PropValue $st 'warm_requests' 0)
-            $warmPct   = [double](Get-PropValue $st 'warm_saved_percent' 0)
-            if ($warmReqs -le 0) {
-                $wRawSum = 0.0
-                $wWireSum = 0.0
-                $wCnt = 0
-                foreach ($hr in $script:ReqHistory) {
-                    if ([int](Get-PropValue $hr 'reused_chunks' 0) -gt 0) {
-                        $wCnt++
-                        $wRawSum += [double](Get-PropValue $hr 'raw_bytes' 0)
-                        $wWireSum += [double](Get-PropValue $hr 'wire_bytes' 0)
-                    }
-                }
-                $warmReqs = $wCnt
-                if ($wRawSum -gt 0) {
-                    $warmPct = ($wRawSum - $wWireSum) * 100.0 / $wRawSum
-                }
-            }
+            $warmTxt = Format-WarmSummary $st
 
             $cRawSum = 0.0
             $cWireSum = 0.0
@@ -1226,12 +1380,6 @@ function Render-MonitorDashboard {
             } else {
                 '首轮--'
             }
-            $warmTxt = if ($warmReqs -gt 0) {
-                "均省{0:N1}%({1})" -f $warmPct, $warmReqs
-            } else {
-                '--(0)'
-            }
-
             $hitPct    = [math]::Round([double](Get-PropValue $st 'chunk_hit_percent' 0), 1)
             $deltaHits = [int64](Get-PropValue $st 'recipe_delta_hits' 0)
             $hdrHits   = [int64](Get-PropValue $st 'header_dedup_hits' 0)
@@ -1410,27 +1558,34 @@ function Render-MonitorDashboard {
 
 Load-ConfigPorts
 
+if ($Once) {
+    Render-MonitorDashboard
+    exit 0
+}
+if ($OpenDashboard) {
+    if (Open-MonitorDashboard) { exit 0 }
+    Write-Warning $script:RecentEvents[-1]
+    exit 1
+}
+
 $monMutex = $null
 $mutexCreated = $false
-if (-not $Once) {
-    try {
-        $monMutex = New-Object System.Threading.Mutex($true, 'Local\TokZipMonitorLock', [ref]$mutexCreated)
-        if (-not $mutexCreated) {
-            Write-Host "[提示] 已有一个 TokZip 监控台窗口正在运行。" -ForegroundColor Yellow
-            Start-Sleep -Seconds 2
-            exit 0
-        }
-    } catch {}
+try {
+    $mutexName = Get-MonitorMutexName $DataDir
+    $monMutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$mutexCreated)
+    if (-not $mutexCreated) {
+        Write-Host "[提示] 所选实例已有一个 TokZip 监控台窗口正在运行。" -ForegroundColor Yellow
+        Start-Sleep -Seconds 2
+        exit 0
+    }
+} catch {
+    Write-Warning '无法确认监控台实例锁，请手动检查。'
+    exit 1
 }
 
 try {
     if (-not $NoAutoStart) {
         $null = Ensure-TokZipClientOnline
-    }
-
-    if ($Once) {
-        Render-MonitorDashboard
-        exit 0
     }
 
     $script:UseVT = Enable-ConsoleVirtualTerminal
@@ -1553,13 +1708,14 @@ try {
                                 }
                             }
                             'W' {
-                                Invoke-OpenWebDashboardHotkey
+                                $null = Invoke-OpenWebDashboardHotkey
                                 $skipNextPoll = $script:Paused
                                 $forceRender = $true
                                 $waitEnd = Get-Date
                                 break
                             }
                             'A' {
+                                if ($MonitorOnly) { break }
                                 Invoke-LaunchTargetHotkey
                                 $skipNextPoll = $script:Paused
                                 $forceRender = $true
@@ -1594,13 +1750,7 @@ try {
                                 $ans = Invoke-GracefulExitMenu
                                 if ($ans -eq 'keep') {
                                     Set-CursorVisibleSafe -Visible $true
-                                    Write-Host "`n已关闭监控台窗口，tokzip-client 继续在后台运行。" -ForegroundColor Green
-                                    $shouldExit = $true
-                                    break
-                                } elseif ($ans -eq 'stop') {
-                                    Set-CursorVisibleSafe -Visible $true
-                                    Get-Process -Name 'tokzip-client' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-                                    Write-Host "`n已停止后台 tokzip-client 进程，再见。" -ForegroundColor Cyan
+                                    Write-Host "`n已退出监控台，未停止任何后台进程。" -ForegroundColor Green
                                     $shouldExit = $true
                                     break
                                 }
