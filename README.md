@@ -50,3 +50,5 @@ Antigravity、Claude Code、Codex、DSH 等都要按**实际启动方式和推�
 </details>
 
 [部署与卸载](AI_DEPLOY.md) · [安全边界](SECURITY.md) · [配置示例](configs/) · [AI 插件](plugins/tokzip/) · [原理图](docs/architecture.png) · [MIT 许可](LICENSE)
+
+社区交流与致谢：[LINUX DO](https://linux.do/)

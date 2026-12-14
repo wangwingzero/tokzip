@@ -50,3 +50,5 @@ Suppose you edit one line at the start of a long file. Fixed-size chunks would s
 </details>
 
 [Setup and removal](AI_DEPLOY.md) · [Security boundaries](SECURITY.md) · [Example configs](configs/) · [AI plugins](plugins/tokzip/) · [Architecture diagram](docs/architecture.png) · [MIT license](LICENSE)
+
+Community & Acknowledgements: [LINUX DO](https://linux.do/)
