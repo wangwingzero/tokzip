@@ -1,0 +1,14 @@
+{
+  "name": "tokzip",
+  "owner": {
+    "name": "wangwingzero"
+  },
+  "plugins": [
+    {
+      "name": "tokzip",
+      "source": "./plugins/tokzip",
+      "description": "Deploy, configure, and diagnose TokZip AI long-context WAN deduplication proxy."
+    }
+  ],
+  "description": "Deploy, configure, and diagnose TokZip for Antigravity, Claude Code, Codex, Gemini CLI, and OpenAI/Anthropic clients."
+}

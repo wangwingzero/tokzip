@@ -1,0 +1,20 @@
+{
+  "name": "tokzip",
+  "interface": {
+    "displayName": "TokZip"
+  },
+  "plugins": [
+    {
+      "name": "tokzip",
+      "source": {
+        "source": "local",
+        "path": "./plugins/tokzip"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

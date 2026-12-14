@@ -1,0 +1,27 @@
+{
+  "listen_addr": "127.0.0.1:10828",
+  "admin_addr": "127.0.0.1:10829",
+  "upstream_socks5": "direct",
+  "direct_relay": true,
+  "target_domains": [
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "api.openai.com",
+    "api.anthropic.com"
+  ],
+  "broadband_min_bytes": 65536,
+  "image_slim_enabled": true,
+  "relays": [
+    {
+      "name": "primary",
+      "match_hosts": [],
+      "relay_url": "https://YOUR_VPS_IP_OR_DOMAIN:18443/v1/relay",
+      "relay_psk": "REPLACE_WITH_64_HEX_PSK",
+      "relay_cert_sha256": "REPLACE_WITH_CERT_SHA256",
+      "broadband_dedup": true,
+      "direct_relay": true,
+      "default": true
+    }
+  ]
+}

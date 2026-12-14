@@ -1,0 +1,20 @@
+# Build artifacts and binaries
+dist/
+*.exe
+*.out
+*.test
+
+# Logs and runtime data
+*.log
+config.json
+mode.override
+
+# Certificates and secret keys
+*.key
+*.cer
+*.crt
+*.pem
+
+# OS metadata
+.DS_Store
+Thumbs.db

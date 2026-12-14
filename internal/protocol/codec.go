@@ -1,0 +1,600 @@
+package protocol
+
+import (
+	"bufio"
+	"bytes"
+	"compress/flate"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+const (
+	FrameMagic     = "AGYW"
+	FrameVersionV1 = 1
+	FrameVersion   = 2
+	CodecFlate     = 1
+	MinDeltaPrefix = 4
+)
+
+type RelayMeta struct {
+	Method  string              `json:"method"`
+	Target  string              `json:"target"`
+	Headers map[string][]string `json:"headers,omitempty"`
+}
+
+type MissingResp struct {
+	Missing     [][32]byte `json:"missing"`
+	BaseMissing bool       `json:"base_missing,omitempty"`
+}
+
+type EncodedStats struct {
+	RawBodyBytes   int
+	NewChunks      int
+	ReusedChunks   int
+	WireBytes      int
+	SlimmedImgs    int
+	RecipeDeltaHit bool
+	HeaderDedupHit bool
+}
+
+type PreparedPayload struct {
+	Meta         RelayMeta
+	HeaderBytes  []byte
+	HeaderHash   [32]byte
+	TextRecipe   [][32]byte
+	TextRecipeID [32]byte
+	BlobHashes   [][32]byte
+	AllChunks    map[[32]byte][]byte
+	RawBodyBytes int
+	SlimmedImgs  int
+}
+
+func ComputeRecipeID(hashes [][32]byte) [32]byte {
+	h := sha256.New()
+	for _, x := range hashes {
+		h.Write(x[:])
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func PreparePayload(meta RelayMeta, rawBody []byte, slimImages bool, slimCache *SlimCache) (*PreparedPayload, error) {
+	allChunks := make(map[[32]byte][]byte)
+
+	hdrJSON, err := json.Marshal(meta.Headers)
+	if err != nil {
+		return nil, err
+	}
+	hdrHash := sha256.Sum256(hdrJSON)
+	allChunks[hdrHash] = hdrJSON
+
+	trimmed, blobs, slimmed, err := ExtractAndSlimInlineImages(rawBody, slimImages, slimCache)
+	if err != nil {
+		return nil, err
+	}
+
+	blobHashes := make([][32]byte, 0, len(blobs))
+	for _, bl := range blobs {
+		blobHashes = append(blobHashes, bl.Hash)
+		if _, ok := allChunks[bl.Hash]; !ok {
+			allChunks[bl.Hash] = bl.Data
+		}
+	}
+
+	textChunks := ChunkBytes(trimmed)
+	textRecipe := make([][32]byte, 0, len(textChunks))
+	for _, ch := range textChunks {
+		textRecipe = append(textRecipe, ch.Hash)
+		if _, ok := allChunks[ch.Hash]; !ok {
+			allChunks[ch.Hash] = ch.Data
+		}
+	}
+
+	return &PreparedPayload{
+		Meta:         RelayMeta{Method: meta.Method, Target: meta.Target},
+		HeaderBytes:  hdrJSON,
+		HeaderHash:   hdrHash,
+		TextRecipe:   textRecipe,
+		TextRecipeID: ComputeRecipeID(textRecipe),
+		BlobHashes:   blobHashes,
+		AllChunks:    allChunks,
+		RawBodyBytes: len(rawBody),
+		SlimmedImgs:  slimmed,
+	}, nil
+}
+
+type EncodeOptions struct {
+	Known         *KnownSet
+	KnownRecipes  *RecipeCache
+	ForcedMissing [][32]byte
+	DisableDelta  bool
+}
+
+// EncodeFrame serializes PreparedPayload into a Protocol v2 AGYW frame with
+// Recipe Prefix Delta and Header Hash deduplication.
+func EncodeFrame(p *PreparedPayload, remoteKnown *KnownSet, forcedMissing [][32]byte) ([]byte, [][32]byte, EncodedStats, error) {
+	return EncodeFrameV2(p, EncodeOptions{
+		Known:         remoteKnown,
+		ForcedMissing: forcedMissing,
+	})
+}
+
+func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, EncodedStats, error) {
+	metaJSON, err := json.Marshal(p.Meta)
+	if err != nil {
+		return nil, nil, EncodedStats{}, err
+	}
+
+	var forceSet map[[32]byte]struct{}
+	if len(opts.ForcedMissing) > 0 {
+		forceSet = make(map[[32]byte]struct{}, len(opts.ForcedMissing))
+		for _, h := range opts.ForcedMissing {
+			forceSet[h] = struct{}{}
+		}
+	}
+
+	var sentHashes [][32]byte
+	seenSent := make(map[[32]byte]struct{})
+	reused := 0
+
+	considerHash := func(h [32]byte) bool {
+		if _, dup := seenSent[h]; dup {
+			return false
+		}
+		if forceSet != nil {
+			if _, need := forceSet[h]; !need {
+				reused++
+				return false
+			}
+			seenSent[h] = struct{}{}
+			sentHashes = append(sentHashes, h)
+			return true
+		}
+		if opts.Known != nil && opts.Known.Has(h) {
+			reused++
+			return false
+		}
+		seenSent[h] = struct{}{}
+		sentHashes = append(sentHashes, h)
+		return true
+	}
+
+	// Header chunk deduplication
+	hdrSent := considerHash(p.HeaderHash)
+	hdrDedupHit := !hdrSent
+
+	for _, h := range p.BlobHashes {
+		considerHash(h)
+	}
+	for _, h := range p.TextRecipe {
+		considerHash(h)
+	}
+	for _, h := range opts.ForcedMissing {
+		if _, dup := seenSent[h]; !dup {
+			if _, exists := p.AllChunks[h]; exists {
+				seenSent[h] = struct{}{}
+				sentHashes = append(sentHashes, h)
+			}
+		}
+	}
+
+	// Longest contiguous subslice delta against client's known remote recipes (handles changing chunk #0)
+	var baseRecipeID [32]byte
+	var dstStart, srcStart, matchLen int
+	deltaFlag := byte(0)
+	if !opts.DisableDelta && opts.KnownRecipes != nil && len(p.TextRecipe) >= MinDeltaPrefix {
+		if bid, ds, ss, ml := opts.KnownRecipes.FindBestRun(p.TextRecipe, MinDeltaPrefix); ml >= MinDeltaPrefix {
+			baseRecipeID = bid
+			dstStart = ds
+			srcStart = ss
+			matchLen = ml
+			deltaFlag = 2
+		}
+	}
+
+	var headHashes, tailHashes [][32]byte
+	if deltaFlag == 2 {
+		headHashes = p.TextRecipe[:dstStart]
+		tailHashes = p.TextRecipe[dstStart+matchLen:]
+	} else {
+		tailHashes = p.TextRecipe
+	}
+
+	var inner bytes.Buffer
+	writeU32(&inner, uint32(len(metaJSON)))
+	inner.Write(metaJSON)
+	inner.Write(p.HeaderHash[:])
+
+	writeU32(&inner, uint32(len(p.BlobHashes)))
+	for _, h := range p.BlobHashes {
+		inner.Write(h[:])
+	}
+
+	inner.WriteByte(deltaFlag)
+	switch deltaFlag {
+	case 1:
+		inner.Write(baseRecipeID[:])
+		writeU32(&inner, uint32(matchLen))
+		writeU32(&inner, uint32(len(tailHashes)))
+		for _, h := range tailHashes {
+			inner.Write(h[:])
+		}
+	case 2:
+		inner.Write(baseRecipeID[:])
+		writeU32(&inner, uint32(srcStart))
+		writeU32(&inner, uint32(matchLen))
+		writeU32(&inner, uint32(len(headHashes)))
+		for _, h := range headHashes {
+			inner.Write(h[:])
+		}
+		writeU32(&inner, uint32(len(tailHashes)))
+		for _, h := range tailHashes {
+			inner.Write(h[:])
+		}
+	default:
+		writeU32(&inner, uint32(len(tailHashes)))
+		for _, h := range tailHashes {
+			inner.Write(h[:])
+		}
+	}
+
+	writeU32(&inner, uint32(len(sentHashes)))
+	for _, h := range sentHashes {
+		data := p.AllChunks[h]
+		inner.Write(h[:])
+		writeU32(&inner, uint32(len(data)))
+		inner.Write(data)
+	}
+
+	var frame bytes.Buffer
+	frame.WriteString(FrameMagic)
+	frame.WriteByte(FrameVersion)
+	frame.WriteByte(CodecFlate)
+
+	fw, err := flate.NewWriter(&frame, 6)
+	if err != nil {
+		return nil, nil, EncodedStats{}, err
+	}
+	if _, err := fw.Write(inner.Bytes()); err != nil {
+		return nil, nil, EncodedStats{}, err
+	}
+	if err := fw.Close(); err != nil {
+		return nil, nil, EncodedStats{}, err
+	}
+
+	stats := EncodedStats{
+		RawBodyBytes:   p.RawBodyBytes,
+		NewChunks:      len(sentHashes),
+		ReusedChunks:   reused,
+		WireBytes:      frame.Len(),
+		SlimmedImgs:    p.SlimmedImgs,
+		RecipeDeltaHit: deltaFlag != 0,
+		HeaderDedupHit: hdrDedupHit,
+	}
+	return frame.Bytes(), sentHashes, stats, nil
+}
+
+// DecodeAndReconstruct parses both v1 and v2 AGYW frames, caches chunks & recipes in RAM,
+// and returns MissingResp when any chunk/header/base-recipe needs 428 retransmission.
+func DecodeAndReconstruct(frameBytes []byte, cache *ChunkCache) (RelayMeta, []byte, [][32]byte, error) {
+	meta, body, mr, err := DecodeAndReconstructV2(frameBytes, cache, nil)
+	return meta, body, mr.Missing, err
+}
+
+func DecodeAndReconstructV2(frameBytes []byte, cache *ChunkCache, recipes *RecipeCache) (RelayMeta, []byte, MissingResp, error) {
+	meta, body, mr, _, err := DecodeStreamV2(bytes.NewReader(frameBytes), cache, recipes)
+	if err != nil || mr.BaseMissing || len(mr.Missing) > 0 {
+		return meta, nil, mr, err
+	}
+	return meta, body.Bytes(), MissingResp{}, nil
+}
+
+type streamCountingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *streamCountingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// DecodeStreamV2 streams and decompresses an AGYW v1/v2 frame directly from wire without
+// buffering the compressed frame or uncompressed inner payload in RAM, and returns a
+// zero-copy ReconstructedBody ready for streaming upstream upload.
+func DecodeStreamV2(raw io.Reader, cache *ChunkCache, recipes *RecipeCache) (RelayMeta, *ReconstructedBody, MissingResp, int64, error) {
+	cr := &streamCountingReader{r: raw}
+	var hdr [6]byte
+	if _, err := io.ReadFull(cr, hdr[:]); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("frame too short")
+		}
+		return RelayMeta{}, nil, MissingResp{}, cr.n, err
+	}
+	if string(hdr[:4]) != FrameMagic {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid magic")
+	}
+	ver := hdr[4]
+	if ver != FrameVersionV1 && ver != FrameVersion {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, fmt.Errorf("unsupported version %d", ver)
+	}
+	if hdr[5] != CodecFlate {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, fmt.Errorf("unsupported codec %d", hdr[5])
+	}
+
+	brWire := bufio.NewReaderSize(cr, 16*1024)
+	fr := flate.NewReader(brWire)
+	defer func() {
+		_ = fr.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(cr, 64*1024))
+	}()
+	r := bufio.NewReaderSize(io.LimitReader(fr, 128*1024*1024), 32*1024)
+
+	metaLen, err := readU32(r)
+	if err != nil || metaLen > 16*1024*1024 {
+		if err != nil {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, fmt.Errorf("flate decode: %w", err)
+		}
+		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid metaLen")
+	}
+	metaBuf := make([]byte, metaLen)
+	if _, err := io.ReadFull(r, metaBuf); err != nil {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, err
+	}
+	var meta RelayMeta
+	if err := json.Unmarshal(metaBuf, &meta); err != nil {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, err
+	}
+	metaBuf = nil
+
+	var hasHdrHash bool
+	var hdrHash [32]byte
+	if ver == FrameVersion {
+		if _, err := io.ReadFull(r, hdrHash[:]); err != nil {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, err
+		}
+		hasHdrHash = true
+	}
+
+	blobCount, err := readU32(r)
+	if err != nil || blobCount > 100000 {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid blobCount")
+	}
+	blobHashes := make([][32]byte, blobCount)
+	for i := uint32(0); i < blobCount; i++ {
+		if _, err := io.ReadFull(r, blobHashes[i][:]); err != nil {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, err
+		}
+	}
+
+	var deltaFlag byte
+	var baseRecipeID [32]byte
+	var prefixLen uint32
+	var srcStart, matchLen uint32
+	var headHashes, tailHashes [][32]byte
+
+	if ver == FrameVersion {
+		deltaFlag, err = r.ReadByte()
+		if err != nil {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, err
+		}
+		switch deltaFlag {
+		case 1:
+			if _, err := io.ReadFull(r, baseRecipeID[:]); err != nil {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, err
+			}
+			prefixLen, err = readU32(r)
+			if err != nil || prefixLen > 1000000 {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid prefixLen")
+			}
+		case 2:
+			if _, err := io.ReadFull(r, baseRecipeID[:]); err != nil {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, err
+			}
+			srcStart, err = readU32(r)
+			if err != nil || srcStart > 1000000 {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid srcStart")
+			}
+			matchLen, err = readU32(r)
+			if err != nil || matchLen > 1000000 {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid matchLen")
+			}
+			headCount, herr := readU32(r)
+			if herr != nil || headCount > 1000000 {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid headCount")
+			}
+			headHashes = make([][32]byte, headCount)
+			for i := uint32(0); i < headCount; i++ {
+				if _, err := io.ReadFull(r, headHashes[i][:]); err != nil {
+					return RelayMeta{}, nil, MissingResp{}, cr.n, err
+				}
+			}
+		}
+	}
+
+	tailCount, err := readU32(r)
+	if err != nil || tailCount > 1000000 {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid tailCount")
+	}
+	tailHashes = make([][32]byte, tailCount)
+	for i := uint32(0); i < tailCount; i++ {
+		if _, err := io.ReadFull(r, tailHashes[i][:]); err != nil {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, err
+		}
+	}
+
+	newCount, err := readU32(r)
+	if err != nil || newCount > 1000000 {
+		return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid newCount")
+	}
+
+	mapHint := int(newCount)
+	if mapHint > 1024 {
+		mapHint = 1024
+	}
+	localChunks := make(map[[32]byte][]byte, mapHint)
+	for i := uint32(0); i < newCount; i++ {
+		var h [32]byte
+		if _, err := io.ReadFull(r, h[:]); err != nil {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, err
+		}
+		dlen, err := readU32(r)
+		if err != nil || dlen > 64*1024*1024 {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("invalid chunk len")
+		}
+		data := make([]byte, dlen)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, err
+		}
+		actual := sha256.Sum256(data)
+		if actual != h {
+			return RelayMeta{}, nil, MissingResp{}, cr.n, errors.New("chunk sha256 mismatch")
+		}
+		if cache != nil {
+			data = cache.PutOwned(h, data)
+		}
+		localChunks[h] = data
+	}
+
+	lookup := func(h [32]byte) ([]byte, bool) {
+		if d, ok := localChunks[h]; ok {
+			return d, true
+		}
+		if cache != nil {
+			return cache.Get(h)
+		}
+		return nil, false
+	}
+
+	var mr MissingResp
+	seenMissing := make(map[[32]byte]struct{})
+	addMissing := func(h [32]byte) {
+		if _, dup := seenMissing[h]; !dup {
+			seenMissing[h] = struct{}{}
+			mr.Missing = append(mr.Missing, h)
+		}
+	}
+
+	if hasHdrHash {
+		if hdrRaw, ok := lookup(hdrHash); ok {
+			var hdrMap map[string][]string
+			if err := json.Unmarshal(hdrRaw, &hdrMap); err != nil {
+				return RelayMeta{}, nil, MissingResp{}, cr.n, fmt.Errorf("invalid header json: %w", err)
+			}
+			meta.Headers = hdrMap
+		} else {
+			addMissing(hdrHash)
+		}
+	}
+
+	var textHashes [][32]byte
+	switch deltaFlag {
+	case 1:
+		if recipes == nil {
+			mr.BaseMissing = true
+		} else {
+			baseHashes, ok := recipes.Get(baseRecipeID)
+			if !ok || uint32(len(baseHashes)) < prefixLen {
+				mr.BaseMissing = true
+			} else {
+				textHashes = make([][32]byte, 0, int(prefixLen)+len(tailHashes))
+				textHashes = append(textHashes, baseHashes[:prefixLen]...)
+				textHashes = append(textHashes, tailHashes...)
+			}
+		}
+	case 2:
+		if recipes == nil {
+			mr.BaseMissing = true
+		} else {
+			baseHashes, ok := recipes.Get(baseRecipeID)
+			if !ok || uint64(srcStart)+uint64(matchLen) > uint64(len(baseHashes)) {
+				mr.BaseMissing = true
+			} else {
+				textHashes = make([][32]byte, 0, len(headHashes)+int(matchLen)+len(tailHashes))
+				textHashes = append(textHashes, headHashes...)
+				textHashes = append(textHashes, baseHashes[srcStart:srcStart+matchLen]...)
+				textHashes = append(textHashes, tailHashes...)
+			}
+		}
+	default:
+		textHashes = tailHashes
+	}
+
+	for _, bh := range blobHashes {
+		if _, ok := lookup(bh); !ok {
+			addMissing(bh)
+		}
+	}
+
+	var textParts [][]byte
+	if !mr.BaseMissing {
+		if len(mr.Missing) == 0 {
+			textParts = make([][]byte, 0, len(textHashes))
+		}
+		for _, th := range textHashes {
+			part, ok := lookup(th)
+			if !ok {
+				addMissing(th)
+				textParts = nil
+				continue
+			}
+			if len(mr.Missing) == 0 {
+				textParts = append(textParts, part)
+			}
+		}
+	}
+
+	if mr.BaseMissing || len(mr.Missing) > 0 {
+		return meta, nil, mr, cr.n, nil
+	}
+
+	body, missingBlobs := BuildReconstructedBody(textParts, lookup)
+	if len(missingBlobs) > 0 {
+		for _, h := range missingBlobs {
+			addMissing(h)
+		}
+		return meta, nil, mr, cr.n, nil
+	}
+
+	if recipes != nil && len(textHashes) >= MinDeltaPrefix {
+		recipes.Put(ComputeRecipeID(textHashes), textHashes)
+	}
+	return meta, body, MissingResp{}, cr.n, nil
+}
+
+func SanitizeRequestHeaders(h http.Header) map[string][]string {
+	out := make(map[string][]string, len(h))
+	for k, vv := range h {
+		lk := strings.ToLower(k)
+		if lk == "host" || lk == "connection" || lk == "proxy-connection" ||
+			lk == "content-length" || lk == "content-encoding" || lk == "transfer-encoding" {
+			continue
+		}
+		cp := make([]string, len(vv))
+		copy(cp, vv)
+		out[k] = cp
+	}
+	return out
+}
+
+func writeU32(w *bytes.Buffer, v uint32) {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], v)
+	w.Write(b[:])
+}
+
+func readU32(r io.Reader) (uint32, error) {
+	var b [4]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint32(b[:]), nil
+}

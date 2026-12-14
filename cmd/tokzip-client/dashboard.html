@@ -1,0 +1,1021 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokZip 去重加速控制台</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --panel: #111827;
+    --panel-2: #161f32;
+    --border: #243047;
+    --text: #e5ecf6;
+    --muted: #8b9bb4;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --emerald: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a78bfa;
+    --mono: ui-monospace, "Cascadia Mono", "Consolas", "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    max-width: 1520px;
+    margin: 0 auto;
+    padding: 14px 18px 28px;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+  }
+  .brand {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    color: #f8fafc;
+  }
+  .live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(34, 197, 94, 0.14);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+  }
+  .live-pill.paused {
+    background: rgba(245, 158, 11, 0.14);
+    color: #fbbf24;
+    border-color: rgba(245, 158, 11, 0.35);
+  }
+  .live-pill.offline {
+    background: rgba(239, 68, 68, 0.14);
+    color: #f87171;
+    border-color: rgba(239, 68, 68, 0.35);
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .badge strong {
+    color: var(--text);
+    font-family: var(--mono);
+    font-weight: 600;
+  }
+  .badge.ok strong { color: #4ade80; }
+  .badge.warn strong { color: #fbbf24; }
+  .badge.err strong { color: #f87171; }
+  .badge.info strong { color: var(--accent); }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  button, select, input {
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    outline: none;
+  }
+  button {
+    cursor: pointer;
+    font-weight: 600;
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+  button:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: #1b2740;
+  }
+  button:disabled {
+    opacity: 0.55;
+    cursor: wait;
+  }
+  button.primary {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
+  }
+  button.primary:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.25);
+  }
+  button.active {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: var(--accent);
+    color: #e0f2fe;
+  }
+  select:focus, input:focus {
+    border-color: var(--accent);
+  }
+  .mode-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--muted);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 1320px) {
+    .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 780px) {
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 520px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 118px;
+  }
+  .card-title {
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 600;
+    letter-spacing: 0.3px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+  .card-main {
+    margin: 6px 0 4px;
+    font-size: 21px;
+    font-weight: 700;
+    font-family: var(--mono);
+    color: #f8fafc;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .card-main .sub-big {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  .card-main.green { color: #4ade80; }
+  .card-main.cyan { color: var(--accent); }
+  .card-main.amber { color: #fbbf24; }
+  .card-main.red { color: #f87171; }
+  .card-sub {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+    line-height: 1.5;
+  }
+  .mini-bars {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .bar-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .bar-row span.lbl {
+    width: 44px;
+    flex: none;
+  }
+  .bar-track {
+    flex: 1;
+    height: 6px;
+    background: #1c263b;
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 0.25s ease;
+  }
+  .bar-fill.green { background: var(--green); }
+  .bar-fill.amber { background: var(--amber); }
+  .bar-fill.red { background: var(--red); }
+  .bar-fill.purple { background: var(--purple); }
+  .relay-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 5px;
+  }
+  .rchip {
+    font-size: 10px;
+    font-family: var(--mono);
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .rchip.ok { border-color: rgba(34, 197, 94, 0.4); color: #4ade80; }
+  .rchip.err { border-color: rgba(239, 68, 68, 0.4); color: #f87171; }
+
+  .table-panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .table-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: #0f1624;
+  }
+  .toolbar-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .toolbar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .search-input {
+    width: 240px;
+    max-width: 100%;
+  }
+  .count-text {
+    font-size: 11px;
+    font-family: var(--mono);
+    color: var(--muted);
+  }
+  .table-wrap {
+    overflow-x: auto;
+    max-height: 62vh;
+    overflow-y: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: #131c2e;
+    color: var(--muted);
+    font-weight: 600;
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 7px 10px;
+    border-bottom: 1px solid rgba(36, 48, 71, 0.55);
+    white-space: nowrap;
+    vertical-align: middle;
+  }
+  tbody tr:hover {
+    background: rgba(56, 189, 248, 0.05);
+  }
+  .mono {
+    font-family: var(--mono);
+  }
+  .tag {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-family: var(--mono);
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--muted);
+    margin-right: 3px;
+  }
+  .tag.relay { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); }
+  .tag.direct { color: #cbd5e1; }
+  .tag.fail { color: #fbbf24; border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
+  .tag.delta { color: #c4b5fd; border-color: rgba(167, 139, 250, 0.4); background: rgba(167, 139, 250, 0.12); }
+  .tag.hdr { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.1); }
+  .tag.img { color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); }
+  .ratio-cell {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 118px;
+  }
+  .ratio-val {
+    width: 48px;
+    text-align: right;
+    font-family: var(--mono);
+    font-weight: 600;
+  }
+  .ratio-val.high { color: #4ade80; }
+  .ratio-val.mid { color: var(--accent); }
+  .ratio-val.low { color: var(--muted); }
+  .ratio-val.neg { color: #f87171; }
+  .status-pill {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-weight: 600;
+    font-size: 11px;
+  }
+  .status-2xx { background: rgba(34, 197, 94, 0.14); color: #4ade80; }
+  .status-4xx { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+  .status-5xx { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+  .path-sub {
+    color: var(--muted);
+    font-size: 10px;
+    margin-left: 5px;
+  }
+  .toast {
+    font-size: 11px;
+    color: #7dd3fc;
+    margin-left: 6px;
+  }
+  .empty-row td {
+    text-align: center;
+    padding: 28px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <h1>TokZip 去重加速控制台</h1>
+      <span id="livePill" class="live-pill"><span class="dot"></span><span id="liveText">实时 2s</span></span>
+      <span class="badge">运行时长 <strong id="uptimeVal">-</strong></span>
+      <span class="badge info">模式 <strong id="modeVal">-</strong></span>
+      <span class="badge">中继 <strong id="relayVal">-</strong></span>
+      <span class="badge">上游出口 <strong id="proxyHostVal">-</strong></span>
+      <span id="failBadge" class="badge ok">Fail-Open <strong id="failVal">0</strong></span>
+    </div>
+    <div class="controls">
+      <div class="mode-group">
+        <label for="modeSelect">切换模式:</label>
+        <select id="modeSelect">
+          <option value="auto">auto</option>
+          <option value="satellite">satellite</option>
+          <option value="satellite-lossless">satellite-lossless</option>
+          <option value="metered">metered</option>
+          <option value="broadband-dedup">broadband-dedup</option>
+          <option value="bypass">bypass</option>
+        </select>
+      </div>
+      <button id="btnPause" type="button">暂停刷新</button>
+      <button id="btnRefresh" type="button">手动刷新</button>
+      <button id="btnHealth" type="button" class="primary">体检中继缓存 (/healthz)</button>
+      <span id="actionMsg" class="toast"></span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="card-title"><span>累计省流</span><span id="reqCountTag" class="mono">0 / 0 reqs</span></div>
+      <div class="card-main green"><span id="savedMbVal">0.00 MB</span><span id="savedPctVal" class="sub-big">0.0%</span></div>
+      <div class="card-sub">
+        <div>等效上行: <span id="ampVal">1.00x</span></div>
+        <div id="rawWireSub">0 B -> 0 B</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>热缓存对比 (Turn 2+)</span><span id="warmCountTag" class="mono">0 次命中</span></div>
+      <div class="card-main cyan"><span id="warmPctVal">0.0%</span><span id="overallVsVal" class="sub-big">总 0.0%</span></div>
+      <div class="mini-bars">
+        <div class="bar-row"><span class="lbl">Turn2+</span><div class="bar-track"><div id="warmBar" class="bar-fill green" style="width:0%"></div></div><span id="warmBarTxt">0%</span></div>
+        <div class="bar-row"><span class="lbl">总平均</span><div class="bar-track"><div id="totalBar" class="bar-fill" style="width:0%"></div></div><span id="totalBarTxt">0%</span></div>
+      </div>
+      <div class="card-sub" id="warmBytesSub">0 B -> 0 B</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>块命中 / Recipe差分 / 去重</span><span id="slimTag" class="mono">大图瘦身 0</span></div>
+      <div class="card-main"><span id="chunkHitVal">0.0%</span></div>
+      <div class="card-sub">
+        <div id="dedupSub">Recipe Δ: 0 | Header去重: 0</div>
+        <div id="infSub">推理请求: 0 (0.0%)</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>下行 Gzip 省流</span><span class="mono">SSE 流式压缩</span></div>
+      <div class="card-main cyan"><span id="downPctVal">0.0%</span></div>
+      <div class="card-sub">
+        <div id="downBytesSub">原始 0 B -> 实收 0 B</div>
+        <div id="downSavedSub">节省 0 B</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>中继健康 &amp; Fail-Open</span><span id="ttfbAvgTag" class="mono">TTFB 0ms</span></div>
+      <div id="healthMain" class="card-main green">健康</div>
+      <div class="card-sub">
+        <div id="healthSub1">Fail-Open: 0 | 直通小包: 0</div>
+        <div id="healthSub2">零解密透传: 0 | RTO: -ms</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>中继缓存占用</span><span id="hzTimeTag" class="mono">未体检</span></div>
+      <div class="card-main"><span id="hzCacheMain">-</span><span id="hzMissingTag" class="sub-big">428补块 -</span></div>
+      <div class="mini-bars">
+        <div class="bar-row"><span id="hzCapLbl" class="lbl">48MB</span><div class="bar-track"><div id="hzCacheBar" class="bar-fill purple" style="width:0%"></div></div><span id="hzPctTxt">0%</span></div>
+      </div>
+      <div id="hzMetaSub" class="card-sub">点击右上角“体检中继缓存”实时探测</div>
+      <div id="hzRelayChips" class="relay-chips"></div>
+    </div>
+  </div>
+
+  <div class="table-panel">
+    <div class="table-toolbar">
+      <div class="toolbar-left">
+        <button type="button" class="filter-btn active" data-filter="all">全部</button>
+        <button type="button" class="filter-btn" data-filter="accel-inf">仅加速推理</button>
+        <button type="button" class="filter-btn" data-filter="direct">直通小包</button>
+        <button type="button" class="filter-btn" data-filter="error">异常</button>
+      </div>
+      <div class="toolbar-right">
+        <input id="searchBox" class="search-input" type="search" placeholder="搜索路径 / 通道 / 状态 / 时间...">
+        <span id="tableCount" class="count-text">0 / 0 条</span>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>路由 / 通道</th>
+            <th>接口路径</th>
+            <th>原始 -&gt; 实传</th>
+            <th>省流进度</th>
+            <th>块命中 / 新 / 特性</th>
+            <th>首包 TTFB / 总耗时(含AI生成)</th>
+            <th>下行压缩</th>
+            <th>HTTP</th>
+          </tr>
+        </thead>
+        <tbody id="reqTbody">
+          <tr class="empty-row"><td colspan="9">等待请求数据...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var paused = false;
+  var activeFilter = "all";
+  var searchQuery = "";
+  var latestStats = null;
+  var lastTableSig = "";
+  var timerId = null;
+
+  var el = function (id) { return document.getElementById(id); };
+
+  function fmtBytes(n) {
+    var v = Number(n) || 0;
+    if (v < 1024) return v.toFixed(0) + " B";
+    if (v < 1048576) return (v / 1024).toFixed(1) + " KB";
+    if (v < 1073741824) return (v / 1048576).toFixed(2) + " MB";
+    return (v / 1073741824).toFixed(2) + " GB";
+  }
+
+  function fmtDuration(sec) {
+    var s = Math.max(0, Math.floor(Number(sec) || 0));
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var r = s % 60;
+    if (h > 0) return h + "h " + m + "m " + r + "s";
+    if (m > 0) return m + "m " + r + "s";
+    return r + "s";
+  }
+
+  function fmtMs(v) {
+    var n = Number(v) || 0;
+    return n >= 1000 ? (n / 1000).toFixed(2) + "s" : n.toFixed(0) + "ms";
+  }
+
+  function shortPath(p) {
+    if (!p) return "-";
+    var lp = p.toLowerCase();
+    var map = [
+      ["streamgeneratecontent", "streamGen"],
+      ["generatecontent", "genCont"],
+      ["/chat/completions", "chatComp"],
+      ["/responses", "responses"],
+      ["/messages", "messages"],
+      ["fetchavailablemodels", "fetchModels"],
+      ["fetchuserinfo", "userInfo"],
+      ["fetchadmincontrols", "adminCtrl"],
+      ["listexperiments", "experiments"],
+      ["cascadenuxes", "cascadeNux"],
+      ["retrieveuserquotasummary", "quotaSum"],
+      ["loadcodeassist", "loadCode"]
+    ];
+    for (var i = 0; i < map.length; i++) {
+      if (lp.indexOf(map[i][0]) !== -1) return map[i][1];
+    }
+    if (p.length > 32) return "..." + p.slice(-29);
+    return p;
+  }
+
+  function setActionMsg(txt) {
+    el("actionMsg").textContent = txt || "";
+  }
+
+  function isAccelInference(r) {
+    var via = r.via || "";
+    var lp = (r.path || "").toLowerCase();
+    return via.indexOf("relay:") === 0 && (
+      (Number(r.raw_bytes) || 0) >= 4096 ||
+      lp.indexOf("generatecontent") !== -1 ||
+      lp.indexOf("/chat/completions") !== -1 ||
+      lp.indexOf("/responses") !== -1 ||
+      lp.indexOf("/messages") !== -1
+    );
+  }
+
+  function isDirectSmall(r) {
+    var via = r.via || "";
+    return via === "direct-small" || via.indexOf("direct") === 0;
+  }
+
+  function isErrorRow(r) {
+    var st = Number(r.status) || 0;
+    var via = r.via || "";
+    return st === 0 || st >= 400 || via === "fail-open" || via.indexOf("err") !== -1;
+  }
+
+  function rowMatches(r) {
+    if (activeFilter === "accel-inf" && !isAccelInference(r)) return false;
+    if (activeFilter === "direct" && !isDirectSmall(r)) return false;
+    if (activeFilter === "error" && !isErrorRow(r)) return false;
+    if (searchQuery) {
+      var hay = [r.time, r.via, r.lane, r.mode, r.path, String(r.status)].join(" ").toLowerCase();
+      if (hay.indexOf(searchQuery) === -1) return false;
+    }
+    return true;
+  }
+
+  function renderStats(d) {
+    latestStats = d;
+
+    var livePill = el("livePill");
+    if (paused) {
+      livePill.className = "live-pill paused";
+      el("liveText").textContent = "已暂停";
+    } else {
+      livePill.className = "live-pill";
+      el("liveText").textContent = "实时 2s";
+    }
+
+    el("uptimeVal").textContent = fmtDuration(d.uptime_sec);
+    var modeObj = d.mode || {};
+    var effMode = d.effective_mode || modeObj.effective_mode || "-";
+    var ov = modeObj.override || "auto";
+    el("modeVal").textContent = effMode + " (" + ov + ")";
+    if (document.activeElement !== el("modeSelect") && ov) {
+      el("modeSelect").value = ov;
+    }
+
+    el("relayVal").textContent = d.active_relay || "直通";
+    el("proxyHostVal").textContent = d.active_proxy_host || (d.upstream_direct ? "direct" : "未识别");
+
+    var failCnt = Number(d.fail_open_requests) || 0;
+    el("failVal").textContent = String(failCnt);
+    el("failBadge").className = failCnt > 0 ? "badge warn" : "badge ok";
+
+    var raw = Number(d.total_raw_bytes) || 0;
+    var wire = Number(d.total_wire_bytes) || 0;
+    var savedBytes = Number(d.saved_bytes) || 0;
+    var savedPct = Number(d.saved_percent) || 0;
+    var amp = wire > 0 ? (raw / wire) : (raw > 0 ? 1 : 1);
+
+    el("reqCountTag").textContent = (d.accelerated_requests || 0) + " / " + (d.total_requests || 0) + " reqs";
+    el("savedMbVal").textContent = fmtBytes(savedBytes);
+    el("savedPctVal").textContent = savedPct.toFixed(1) + "%";
+    el("ampVal").textContent = amp.toFixed(2) + "x";
+    el("rawWireSub").textContent = fmtBytes(raw) + " -> " + fmtBytes(wire);
+
+    var warmPct = Number(d.warm_saved_percent) || 0;
+    var warmReqs = Number(d.warm_requests) || 0;
+    var warmRaw = Number(d.warm_raw_bytes) || 0;
+    var warmWire = Number(d.warm_wire_bytes) || 0;
+    el("warmCountTag").textContent = warmReqs + " 次命中";
+    el("warmPctVal").textContent = warmPct.toFixed(1) + "%";
+    el("overallVsVal").textContent = "总 " + savedPct.toFixed(1) + "%";
+    el("warmBar").style.width = Math.max(0, Math.min(100, warmPct)).toFixed(1) + "%";
+    el("warmBarTxt").textContent = warmPct.toFixed(0) + "%";
+    el("totalBar").style.width = Math.max(0, Math.min(100, savedPct)).toFixed(1) + "%";
+    el("totalBarTxt").textContent = savedPct.toFixed(0) + "%";
+    el("warmBytesSub").textContent = fmtBytes(warmRaw) + " -> " + fmtBytes(warmWire);
+
+    el("chunkHitVal").textContent = (Number(d.chunk_hit_percent) || 0).toFixed(1) + "%";
+    el("slimTag").textContent = "大图瘦身 " + (d.slimmed_images || 0);
+    el("dedupSub").textContent = "Recipe Δ: " + (d.recipe_delta_hits || 0) + " | Header去重: " + (d.header_dedup_hits || 0);
+    el("infSub").textContent = "推理请求: " + (d.inference_requests || 0) + " (" + (Number(d.inference_saved_percent) || 0).toFixed(1) + "%)";
+
+    var dRaw = Number(d.downlink_raw_bytes) || 0;
+    var dWire = Number(d.downlink_wire_bytes) || 0;
+    var dPct = Number(d.downlink_saved_percent) || 0;
+    el("downPctVal").textContent = dPct.toFixed(1) + "%";
+    el("downBytesSub").textContent = "原始 " + fmtBytes(dRaw) + " -> 实收 " + fmtBytes(dWire);
+    el("downSavedSub").textContent = "节省 " + fmtBytes(Math.max(0, dRaw - dWire));
+
+    var healthy = Boolean(d.relay_healthy);
+    var cbRem = Number(d.circuit_open_rem_sec) || 0;
+    var healthMain = el("healthMain");
+    if (healthy) {
+      healthMain.textContent = "健康";
+      healthMain.className = "card-main green";
+    } else {
+      healthMain.textContent = "熔断 " + cbRem + "s";
+      healthMain.className = "card-main amber";
+    }
+    el("ttfbAvgTag").textContent = "均TTFB " + (Number(d.avg_ttfb_ms) || 0).toFixed(0) + "ms";
+    el("healthSub1").textContent = "Fail-Open: " + failCnt + " | 直通小包: " + (d.direct_small_requests || 0);
+    el("healthSub2").textContent = "零解密透传: " + (d.passthrough_conns || 0) + " | RTO: " + (modeObj.initial_rto_ms || "-") + "ms";
+
+    renderTable(d);
+  }
+
+  function makeTag(text, cls) {
+    var span = document.createElement("span");
+    span.className = "tag" + (cls ? " " + cls : "");
+    span.textContent = text;
+    return span;
+  }
+
+  function renderTable(d) {
+    var allRows = Array.isArray(d.recent) ? d.recent : [];
+    var filtered = [];
+    for (var i = allRows.length - 1; i >= 0; i--) {
+      if (rowMatches(allRows[i])) {
+        filtered.push(allRows[i]);
+      }
+    }
+
+    var totalStored = d.history_total !== undefined ? d.history_total : allRows.length;
+    el("tableCount").textContent = filtered.length + " / " + totalStored + " 条";
+
+    var sig = activeFilter + "|" + searchQuery + "|" + (d.total_requests || 0) + "|" + totalStored + "|" + filtered.length;
+    if (filtered.length > 0) {
+      var head = filtered[0];
+      var tail = filtered[filtered.length - 1];
+      sig += "|" + head.time + ":" + head.path + ":" + head.elapsed_ms + ":" + head.wire_bytes;
+      sig += "|" + tail.time + ":" + tail.path + ":" + tail.elapsed_ms;
+    }
+    if (sig === lastTableSig) {
+      return;
+    }
+    lastTableSig = sig;
+
+    var tbody = el("reqTbody");
+    if (filtered.length === 0) {
+      var trEmpty = document.createElement("tr");
+      trEmpty.className = "empty-row";
+      var tdEmpty = document.createElement("td");
+      tdEmpty.colSpan = 9;
+      tdEmpty.textContent = allRows.length === 0 ? "暂无请求记录" : "当前筛选条件下无匹配记录";
+      trEmpty.appendChild(tdEmpty);
+      tbody.replaceChildren(trEmpty);
+      return;
+    }
+
+    var frag = document.createDocumentFragment();
+    for (var idx = 0; idx < filtered.length; idx++) {
+      var r = filtered[idx];
+      var tr = document.createElement("tr");
+
+      // 1. Time
+      var tdTime = document.createElement("td");
+      tdTime.className = "mono";
+      tdTime.textContent = r.time || "-";
+      tr.appendChild(tdTime);
+
+      // 2. Route / Lane
+      var tdVia = document.createElement("td");
+      var via = r.via || "relay";
+      var viaCls = via.indexOf("relay:") === 0 ? "relay" : (via === "fail-open" || via.indexOf("err") !== -1 ? "fail" : "direct");
+      tdVia.appendChild(makeTag(via, viaCls));
+      if (r.lane) tdVia.appendChild(makeTag(r.lane, ""));
+      if (r.mode) tdVia.appendChild(makeTag(r.mode, ""));
+      tr.appendChild(tdVia);
+
+      // 3. Path
+      var tdPath = document.createElement("td");
+      tdPath.className = "mono";
+      tdPath.title = r.path || "";
+      var sp = document.createElement("span");
+      sp.textContent = shortPath(r.path);
+      tdPath.appendChild(sp);
+      if (r.path && shortPath(r.path) !== r.path) {
+        var sub = document.createElement("span");
+        sub.className = "path-sub";
+        sub.textContent = r.path.length > 40 ? r.path.slice(0, 40) + "..." : r.path;
+        tdPath.appendChild(sub);
+      }
+      tr.appendChild(tdPath);
+
+      // 4. Raw -> Wire
+      var tdBytes = document.createElement("td");
+      tdBytes.className = "mono";
+      tdBytes.textContent = fmtBytes(r.raw_bytes) + " -> " + fmtBytes(r.wire_bytes);
+      if (r.saved_bytes !== undefined) tdBytes.title = "节省 " + fmtBytes(r.saved_bytes);
+      tr.appendChild(tdBytes);
+
+      // 5. Saved % + bar
+      var tdRatio = document.createElement("td");
+      var wrap = document.createElement("div");
+      wrap.className = "ratio-cell";
+      var pct = Number(r.saved_ratio) || 0;
+      var valSpan = document.createElement("span");
+      var pctCls = pct >= 90 ? "high" : (pct >= 50 ? "mid" : (pct < 0 ? "neg" : "low"));
+      valSpan.className = "ratio-val " + pctCls;
+      valSpan.textContent = pct.toFixed(1) + "%";
+      var track = document.createElement("div");
+      track.className = "bar-track";
+      var fill = document.createElement("div");
+      fill.className = "bar-fill " + (pct >= 90 ? "green" : (pct < 0 ? "red" : ""));
+      fill.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + "%";
+      track.appendChild(fill);
+      wrap.appendChild(valSpan);
+      wrap.appendChild(track);
+      tdRatio.appendChild(wrap);
+      tr.appendChild(tdRatio);
+
+      // 6. Chunks + flags
+      var tdChunks = document.createElement("td");
+      tdChunks.className = "mono";
+      var chunkTxt = document.createElement("span");
+      chunkTxt.textContent = (r.reused_chunks || 0) + "/" + (r.new_chunks || 0) + " ";
+      tdChunks.appendChild(chunkTxt);
+      if (r.recipe_delta_hit) tdChunks.appendChild(makeTag("Δ", "delta"));
+      if (r.header_dedup_hit) tdChunks.appendChild(makeTag("Hdr", "hdr"));
+      if ((r.slimmed_imgs || 0) > 0) tdChunks.appendChild(makeTag("Img×" + r.slimmed_imgs, "img"));
+      tr.appendChild(tdChunks);
+
+      // 7. TTFB / Total elapsed
+      var tdTimeMs = document.createElement("td");
+      tdTimeMs.className = "mono";
+      var ttfb = r.ttfb_ms !== undefined ? r.ttfb_ms : 0;
+      var elap = r.elapsed_ms !== undefined ? r.elapsed_ms : 0;
+      tdTimeMs.textContent = fmtMs(ttfb) + " / " + fmtMs(elap);
+      tr.appendChild(tdTimeMs);
+
+      // 8. Downlink compression
+      var tdDown = document.createElement("td");
+      tdDown.className = "mono";
+      var dr = Number(r.down_raw_bytes) || 0;
+      var dw = Number(r.down_wire_bytes) || 0;
+      var dp = Number(r.down_saved_ratio) || 0;
+      tdDown.textContent = fmtBytes(dr) + "->" + fmtBytes(dw) + (dp > 0 ? " (" + dp.toFixed(0) + "%)" : "");
+      tr.appendChild(tdDown);
+
+      // 9. HTTP status
+      var tdSt = document.createElement("td");
+      var stCode = Number(r.status) || 0;
+      var stPill = document.createElement("span");
+      stPill.className = "status-pill " + (stCode >= 500 || stCode === 0 ? "status-5xx" : (stCode >= 400 ? "status-4xx" : "status-2xx"));
+      stPill.textContent = stCode > 0 ? String(stCode) : "ERR";
+      tdSt.appendChild(stPill);
+      tr.appendChild(tdSt);
+
+      frag.appendChild(tr);
+    }
+    tbody.replaceChildren(frag);
+  }
+
+  function renderRelayHealth(res) {
+    var relays = Array.isArray(res.relays) ? res.relays : [];
+    el("hzTimeTag").textContent = res.checked_at ? res.checked_at.slice(11, 19) : "已体检";
+
+    var chips = el("hzRelayChips");
+    chips.replaceChildren();
+
+    if (relays.length === 0) {
+      el("hzCacheMain").textContent = "无中继";
+      el("hzMissingTag").textContent = "-";
+      el("hzCacheBar").style.width = "0%";
+      el("hzPctTxt").textContent = "0%";
+      el("hzMetaSub").textContent = "未配置中继节点";
+      return;
+    }
+
+    var primary = null;
+    for (var i = 0; i < relays.length; i++) {
+      var item = relays[i];
+      var chip = document.createElement("span");
+      chip.className = "rchip " + (item.ok ? "ok" : "err");
+      chip.textContent = item.name + (item.ok ? " " + item.latency_ms + "ms" : " 异常");
+      chip.title = item.ok ? ("块:" + item.cache_chunks + " 占用:" + fmtBytes(item.cache_bytes) + " 428:" + item.missing_reqs) : (item.error || "探测失败");
+      chips.appendChild(chip);
+      if (!primary && item.name === res.active_relay) primary = item;
+    }
+    if (!primary) {
+      for (var j = 0; j < relays.length; j++) {
+        if (relays[j].ok) { primary = relays[j]; break; }
+      }
+    }
+    if (!primary) primary = relays[0];
+
+    if (primary.ok) {
+      var capBytes = 48 * 1048576;
+      if (primary.cache_bytes > capBytes) {
+        capBytes = Math.ceil(primary.cache_bytes / (64 * 1048576)) * (64 * 1048576);
+      }
+      var capMbLabel = Math.round(capBytes / 1048576) + "MB";
+      var pct = Math.min(100, (primary.cache_bytes / capBytes) * 100);
+      el("hzCapLbl").textContent = capMbLabel;
+      el("hzCacheMain").textContent = fmtBytes(primary.cache_bytes);
+      el("hzMissingTag").textContent = "428补块 " + primary.missing_reqs;
+      el("hzCacheBar").style.width = pct.toFixed(1) + "%";
+      el("hzCacheBar").className = "bar-fill " + (pct > 90 ? "amber" : "purple");
+      el("hzPctTxt").textContent = pct.toFixed(0) + "%";
+      el("hzMetaSub").textContent = primary.name + " | 块:" + primary.cache_chunks + " | Recipe:" + primary.recipes_cached + " | " + primary.latency_ms + "ms";
+    } else {
+      el("hzCacheMain").textContent = "不可达";
+      el("hzMissingTag").textContent = primary.name;
+      el("hzCacheBar").style.width = "0%";
+      el("hzPctTxt").textContent = "-";
+      el("hzMetaSub").textContent = primary.error || "健康检查失败";
+    }
+  }
+
+  function fetchStats() {
+    fetch("/stats?limit=200", { cache: "no-store" })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.json();
+      })
+      .then(renderStats)
+      .catch(function (err) {
+        el("livePill").className = "live-pill offline";
+        el("liveText").textContent = "离线";
+        setActionMsg("读取 /stats 失败: " + err.message);
+      });
+  }
+
+  function checkRelayHealth() {
+    var btn = el("btnHealth");
+    btn.disabled = true;
+    btn.textContent = "正在体检...";
+    setActionMsg("");
+    fetch("/relay-health", { cache: "no-store" })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.json();
+      })
+      .then(function (data) {
+        renderRelayHealth(data);
+        setActionMsg("中继体检完成");
+      })
+      .catch(function (err) {
+        setActionMsg("体检失败: " + err.message);
+      })
+      .finally(function () {
+        btn.disabled = false;
+        btn.textContent = "体检中继缓存 (/healthz)";
+      });
+  }
+
+  function switchMode(newMode) {
+    setActionMsg("切换模式中...");
+    fetch("/mode?set=" + encodeURIComponent(newMode), { method: "POST" })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.json();
+      })
+      .then(function (st) {
+        setActionMsg("已切至 " + (st.effective_mode || newMode));
+        fetchStats();
+      })
+      .catch(function (err) {
+        setActionMsg("模式切换失败: " + err.message);
+      });
+  }
+
+  function startLoop() {
+    if (timerId !== null) clearInterval(timerId);
+    timerId = setInterval(function () {
+      if (!paused) fetchStats();
+    }, 2000);
+  }
+
+  el("btnPause").addEventListener("click", function () {
+    paused = !paused;
+    el("btnPause").textContent = paused ? "继续刷新" : "暂停刷新";
+    if (latestStats) renderStats(latestStats);
+    if (!paused) fetchStats();
+  });
+
+  el("btnRefresh").addEventListener("click", function () {
+    setActionMsg("");
+    fetchStats();
+  });
+
+  el("btnHealth").addEventListener("click", checkRelayHealth);
+
+  el("modeSelect").addEventListener("change", function (ev) {
+    switchMode(ev.target.value);
+  });
+
+  var filterBtns = document.querySelectorAll(".filter-btn");
+  for (var i = 0; i < filterBtns.length; i++) {
+    filterBtns[i].addEventListener("click", function (ev) {
+      for (var j = 0; j < filterBtns.length; j++) filterBtns[j].classList.remove("active");
+      ev.currentTarget.classList.add("active");
+      activeFilter = ev.currentTarget.getAttribute("data-filter") || "all";
+      if (latestStats) renderTable(latestStats);
+    });
+  }
+
+  el("searchBox").addEventListener("input", function (ev) {
+    searchQuery = (ev.target.value || "").trim().toLowerCase();
+    if (latestStats) renderTable(latestStats);
+  });
+
+  fetchStats();
+  startLoop();
+})();
+</script>
+</body>
+</html>

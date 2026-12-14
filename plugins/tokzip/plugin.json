@@ -1,0 +1,28 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tokzip",
+  "version": "1.0.0",
+  "description": "Set up and diagnose TokZip AI long-context deduplication WAN accelerator from verified releases.",
+  "author": { "name": "wangwingzero" },
+  "homepage": "https://github.com/wangwingzero/tokzip",
+  "repository": "https://github.com/wangwingzero/tokzip",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/setup/SKILL.md",
+      "interface": {
+        "displayName": "TokZip",
+        "shortDescription": "Accelerate AI long-context uploads by 92%-99.6%",
+        "longDescription": "Deploy TokZip server and local client from verified GitHub Releases, configure a Name-Constrained local CA, and verify real multi-turn deduplication without disrupting existing proxies or IDEs.",
+        "developerName": "wangwingzero",
+        "category": "Developer Tools",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://github.com/wangwingzero/tokzip",
+        "defaultPrompt": [
+          "Set up TokZip for my AI coding tools.",
+          "Diagnose my TokZip connection and deduplication status."
+        ]
+      }
+    }
+  }
+}

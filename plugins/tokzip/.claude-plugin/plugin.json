@@ -1,0 +1,9 @@
+{
+  "name": "tokzip",
+  "version": "1.0.0",
+  "description": "Set up and diagnose TokZip AI long-context deduplication WAN accelerator from verified releases.",
+  "author": { "name": "wangwingzero" },
+  "homepage": "https://github.com/wangwingzero/tokzip",
+  "repository": "https://github.com/wangwingzero/tokzip",
+  "license": "MIT"
+}
