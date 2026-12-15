@@ -253,3 +253,85 @@ assert.doesNotMatch(text('channels'), /证书未受信任/);
 assert.match(text('channels'), /有加速记录/);
 `)
 }
+
+func TestHubUIPassthroughAndInactiveRelay(test *testing.T) {
+	runHubUI(test, `
+await tick();
+profiles = [first];
+Object.assign(stats, {passthrough_conns: 23, passthrough_up_bytes: 4096, passthrough_down_bytes: 2621440,
+  allowed_domains: ['one.example', 'two.example']});
+Object.assign(relay, {ok: false, error: 'active unavailable'});
+first.health.relays.push({...relay, name: 'other', error: 'unused unavailable'});
+await fire();
+const card = get('channels').children[0];
+const visible = card.children.filter(item => !find(item, 'details').length).map(item => item.textContent).join(' ');
+assert.match(visible, /透传.*23.*上行 4\.0 KB.*下行 2\.5 MB/);
+assert.doesNotMatch(visible, /one\.example/);
+assert.match(find(card, 'details')[0].textContent, /可加速域名.*one\.example.*two\.example.*透传.*HTTP 明细.*节省/);
+assert.match(text('upload'), /6\.0 KB/);
+const [active, inactive] = get('relays').children;
+assert.match(active.textContent, /当前选用.*检查失败.*active unavailable/);
+assert.match(inactive.textContent, /未选用 · 上次检查未通过/);
+assert.doesNotMatch(inactive.textContent, /可用|检查失败|unused unavailable|912/);
+assert.match(inactive.className, /muted/);
+stats.active_relay = 'other';
+await fire();
+assert.match(get('relays').children[1].textContent, /当前选用.*检查失败.*unused unavailable/);
+`)
+}
+
+func TestHubUIRelayDialAndHealth(test *testing.T) {
+	runHubUI(test, `
+await tick();
+profiles = [first];
+Object.assign(stats, {relay_dial: 'direct', upstream_direct: false, proxy_detection_enabled: false, relay_fallback_enabled: false});
+stats.recent.push({path: '/retry', time: '10:21:12', status: 200, via: 'fail-open'});
+await fire();
+const details = () => find(get('channels'), 'details')[0].textContent;
+assert.match(text('channels'), /HK.*中继直连/);
+assert.match(details(), /直连中继不跟随节点切换/);
+assert.match(details(), /未配置节点检测/);
+assert.doesNotMatch(details(), /出口故障|小包直连|回退直连/);
+assert.match(text('history'), /回退.*原上游.*小包.*原上游/);
+assert.doesNotMatch(text('history'), /直连/);
+relay.ok = false;
+await fire();
+assert.match(text('channels'), /中继检查失败/);
+assert.doesNotMatch(text('channels'), /有加速记录/);
+assert.equal(text('accelerated'), '3');
+Object.assign(stats, {relay_dial: 'socks5', proxy_detection_enabled: true});
+relay.ok = true;
+first.health.relays.push({name: 'other', ok: false});
+await fire();
+assert.match(text('channels'), /中继经 SOCKS5/);
+assert.match(text('channels'), /有加速记录/);
+assert.doesNotMatch(text('channels'), /中继检查失败|直连中继|未配置节点检测/);
+Object.assign(stats, {relay_dial: '', active_relay: '', effective_mode: 'bypass'});
+await fire();
+assert.doesNotMatch(text('channels'), /中继经 SOCKS5|中继直连/);
+`)
+}
+
+func TestHubUIRelayFallback(test *testing.T) {
+	runHubUI(test, `
+await tick();
+profiles = [first];
+Object.assign(stats, {relay_dial: 'direct', relay_fallback_enabled: true, relay_fallback_active: false});
+await fire();
+assert.match(text('channels'), /HK · 直连优先/);
+assert.match(text('channels'), /TCP\/TLS.*SOCKS5.*同一中继/);
+assert.doesNotMatch(text('channels'), /不跟随节点切换|上次拨号经备用/);
+stats.relay_fallback_active = true;
+await fire();
+assert.match(text('channels'), /HK · 上次拨号经备用 SOCKS5/);
+assert.doesNotMatch(text('channels'), /不跟随节点切换/);
+stats.relay_fallback_enabled = false;
+await fire();
+assert.match(text('channels'), /HK · 中继直连.*直连中继不跟随节点切换/);
+assert.doesNotMatch(text('channels'), /备用 SOCKS5/);
+Object.assign(stats, {relay_dial: 'socks5', relay_fallback_enabled: true});
+await fire();
+assert.match(text('channels'), /HK · 中继经 SOCKS5/);
+assert.doesNotMatch(text('channels'), /备用 SOCKS5|不跟随节点切换/);
+`)
+}

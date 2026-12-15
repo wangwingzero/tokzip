@@ -709,6 +709,34 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
+func TestStatsRelayDialAndDetection(test *testing.T) {
+	for _, sample := range []struct {
+		name, upstream, mode, wantDial string
+		direct, detect                 bool
+	}{
+		{"direct relay with proxy", "127.0.0.1:10808", "metered", "direct", true, false},
+		{"direct upstream", "direct", "metered", "direct", false, true},
+		{"via proxy", "127.0.0.1:10808", "metered", "socks5", false, true},
+		{"no active relay", "127.0.0.1:10808", "bypass", "", false, false},
+	} {
+		test.Run(sample.name, func(test *testing.T) {
+			dir := test.TempDir()
+			cfg := Config{UpstreamSOCKS5: sample.upstream, DirectRelay: sample.direct,
+				RelayURL: "https://relay.test/v1/relay", OverridePath: filepath.Join(dir, "mode.override")}
+			if sample.detect {
+				cfg.V2RayConfigPath = filepath.Join(dir, "missing.json")
+			}
+			if err := os.WriteFile(cfg.OverridePath, []byte(sample.mode), 0o600); err != nil {
+				test.Fatal(err)
+			}
+			stats := NewClientApp(cfg, nil).statsSnapshot(0)
+			if stats["relay_dial"] != sample.wantDial || stats["proxy_detection_enabled"] != sample.detect {
+				test.Fatalf("got dial=%v, detection=%v", stats["relay_dial"], stats["proxy_detection_enabled"])
+			}
+		})
+	}
+}
+
 func TestStatsHistoryCapAndLimits(t *testing.T) {
 	tmp := t.TempDir()
 	ov := filepath.Join(tmp, "mode.override")

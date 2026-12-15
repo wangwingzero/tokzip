@@ -69,6 +69,8 @@ article { display: flex; flex-direction: column; padding: 16px 20px 0 }
 .gateway:empty { display: none }
 .numbers { margin: auto 0 14px; padding-top: 14px; display: flex; gap: 12px; justify-content: space-between; flex-wrap: wrap }
 .numbers dd { font-weight: 600; font-size: 18px }
+.traffic { margin: 0 0 12px; display: flex; flex-wrap: wrap; gap: 4px 16px }
+.traffic span { white-space: nowrap }
 .hint { margin: 8px 0 0; font-size: 13px }
 .foot { position: relative; border-top: 1px solid var(--rule); font-size: 13px }
 .foot a { display: flex; align-items: center; position: absolute; right: 0; top: 0 }
@@ -181,8 +183,9 @@ tbody tr:hover { background: var(--soft) }
   const byId = id => document.getElementById(id);
   const count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—';
   const modes = {bypass: '旁路', 'broadband-dedup': '宽带去重', metered: '计费网络', satellite: '卫星网络'};
-  const viaNames = {'direct-small': '小包直连', 'direct-bypass': '旁路直连', 'direct-oversize': '超限直连',
-    'direct-encoding': '编码直连', 'direct-prep-err': '预处理失败直连', 'fail-open': '回退直连'};
+  const viaNames = {'direct-small': '小包', 'direct-bypass': '旁路', 'direct-oversize': '超限',
+    'direct-encoding': '编码不支持', 'direct-enc-err': '编码失败', 'direct-prep-err': '预处理失败',
+    'direct-relay-limit': '中继限额', 'fail-open': '回退'};
   const clock = date => date.toLocaleTimeString('zh-CN', {hour12: false});
   function node(tag, text, style = '') {
     const item = document.createElement(tag);
@@ -238,6 +241,7 @@ tbody tr:hover { background: var(--soft) }
     if (profile.error) return ['通道异常', 'bad'];
     if (stats.effective_mode === 'bypass') return ['当前旁路', 'warn'];
     if (stats.active_relay && stats.relay_healthy === false) return ['中继熔断', 'bad'];
+    if (stats.active_relay && profile.health?.relays?.some(relay => relay.name === stats.active_relay && relay.ok === false)) return ['中继检查失败', 'bad'];
     if (stats.accelerated_requests > 0) return ['有加速记录', 'ok'];
     if (stats.total_requests > 0) return ['暂无成功加速', 'warn'];
     if (stats.passthrough_conns > 0) return ['仅透传', 'warn'];
@@ -268,6 +272,7 @@ tbody tr:hover { background: var(--soft) }
     const hint = node('p', null, 'hint warn');
     const warning = node('p', null, 'hint bad');
     const numbers = node('dl', null, 'numbers');
+    const traffic = node('p', null, 'traffic muted');
     const foot = node('div', null, 'foot');
     const details = node('details');
     const diagnostic = node('div');
@@ -281,8 +286,8 @@ tbody tr:hover { background: var(--soft) }
       link.setAttribute('aria-label', `打开${profile.name}管理页`);
       foot.append(link);
     }
-    card.append(top, route, agents, gateway, warning, hint, numbers, foot);
-    return {card, badge, route, agents, gateway, warning, hint, numbers, diagnostic};
+    card.append(top, route, agents, gateway, warning, hint, numbers, traffic, foot);
+    return {card, badge, route, agents, gateway, warning, hint, numbers, traffic, diagnostic};
   }
   function metric(label, value, style) {
     const item = node('div');
@@ -295,7 +300,11 @@ tbody tr:hover { background: var(--soft) }
     view.badge.className = 'signal badge ' + style;
     view.badge.textContent = label;
     const mode = stats?.effective_mode;
-    view.route.textContent = [profile.proxy_port ? `SOCKS5 :${profile.proxy_port}` : '', modes[mode] || mode, stats?.active_relay].filter(Boolean).join(' · ');
+    const dial = stats?.active_relay && stats.relay_dial;
+    const fallback = dial === 'direct' && stats.relay_fallback_enabled === true;
+    let route = dial === 'direct' ? '中继直连' : dial === 'socks5' ? '中继经 SOCKS5' : '';
+    if (fallback) route = stats.relay_fallback_active ? '上次拨号经备用 SOCKS5' : '直连优先';
+    view.route.textContent = [profile.proxy_port ? `本机 SOCKS5 :${profile.proxy_port}` : '', modes[mode] || mode, stats?.active_relay, route].filter(Boolean).join(' · ');
     view.agents.replaceChildren(node('small', '配置的 Agent'), profile.agents?.join('、') || '未指定');
     const connections = [];
     if (Number.isFinite(profile.connections)) connections.push('TokZip ' + count(profile.connections));
@@ -309,13 +318,26 @@ tbody tr:hover { background: var(--soft) }
     view.diagnostic.replaceChildren(node('p', diagnosis(profile)));
     if (!stats) {
       view.numbers.replaceChildren(node('div', '本机数据暂不可用', 'muted'));
+      view.traffic.replaceChildren();
       return;
     }
     const upload = savings(stats.total_raw_bytes, stats.total_wire_bytes);
     const download = savings(stats.downlink_raw_bytes, stats.downlink_wire_bytes);
     view.numbers.replaceChildren(metric('本机请求', count(stats.total_requests)), metric('成功加速', count(stats.accelerated_requests)),
       metric('上行' + upload.label, upload.amount, upload.style), metric('下行' + download.label, download.amount, download.style));
-    view.diagnostic.append(node('p', `累计透传 ${count(stats.passthrough_conns)} 个连接 · 小包直连 ${count(stats.direct_small_requests)} 次 · 回退直连 ${count(stats.fail_open_requests)} 次`, 'muted'),
+    view.traffic.replaceChildren(node('span', `累计透传 ${count(stats.passthrough_conns)} 个连接`),
+      node('span', `上行 ${bytes(stats.passthrough_up_bytes)}`), node('span', `下行 ${bytes(stats.passthrough_down_bytes)}`));
+    const domains = Array.isArray(stats.allowed_domains) ? stats.allowed_domains.join('、') || '无' : '未上报';
+    if (fallback) {
+      view.diagnostic.append(node('p', '优先直连。仅当 TCP/TLS 建连遇到网络错误时，才经备用 SOCKS5 连接同一中继。', 'muted'));
+    } else if (dial === 'direct') {
+      view.diagnostic.append(node('p', '直连中继不跟随节点切换。', 'muted'));
+    }
+    if (stats.proxy_detection_enabled === false) view.diagnostic.append(node('p', '未配置节点检测，不显示当前代理节点。', 'muted'));
+    const upstream = stats.upstream_direct === true ? '原上游直连' : stats.upstream_direct === false ? '原上游经 SOCKS5' : '原上游';
+    view.diagnostic.append(node('p', `可加速域名（证书与通道配置的交集） ${domains}`),
+      node('p', '其他主机仅透传，不生成 HTTP 明细，流量不计入节省量。', 'muted'),
+      node('p', `${upstream} · 小包 ${count(stats.direct_small_requests)} 次 · 回退 ${count(stats.fail_open_requests)} 次`, 'muted'),
       node('p', `流错误 ${count(stats.stream_errors)} 次 · 结果不确定 ${count(stats.uncertain_requests)} 次`, stats.stream_errors || stats.uncertain_requests ? 'warn' : 'muted'),
       node('p', `上行 ${upload.pair} · 下行 ${download.pair}`, 'muted'));
   }
@@ -346,6 +368,12 @@ tbody tr:hover { background: var(--soft) }
     return health.relays.map(relay => {
       const active = profile.stats?.active_relay;
       const status = !profile.stats ? '本机状态未知' : active === relay.name ? '当前选用' : '未选用';
+      if (profile.stats && active !== relay.name && !relay.ok) {
+        const inactive = row(cell('通道 / 中继', `${profile.name} / ${relay.name}`), cell('健康检查', '未选用 · 上次检查未通过'),
+          cell('请求数', '—'), cell('原始 → 实传', '—'), cell('上行净节省', '—'), cell('检查时间', stamp));
+        inactive.className = 'muted';
+        return inactive;
+      }
       const result = savings(relay.raw_bytes, relay.wire_bytes);
       return row(cell('通道 / 中继', `${profile.name} / ${relay.name}`, status),
         cell('健康检查', relay.ok ? '可用' : '检查失败', relay.ok ? count(relay.latency_ms) + ' ms' : relay.error, relay.ok ? 'ok' : 'bad'),
@@ -359,7 +387,7 @@ tbody tr:hover { background: var(--soft) }
     if (!recent?.length) return [message(7, profile.name + ' · ' + diagnosis(profile))];
     return recent.slice(-12).reverse().map(request => {
       const via = request.via || '';
-      const route = via.startsWith('relay:') ? '中继 ' + via.slice(6) : viaNames[via] || via || '—';
+      const route = via.startsWith('relay:') ? '中继 ' + via.slice(6) : viaNames[via] ? viaNames[via] + ' · 原上游' : via || '—';
       const failed = request.error || !request.status || request.status >= 400;
       return row(cell('时间', request.time || '—', '', 'mono'), cell('通道', profile.name), cell('请求路径', request.path || '—', '', 'mono'),
         cell('处理方式', route), cell('原始 → 实传', savings(request.raw_bytes, request.wire_bytes).pair),

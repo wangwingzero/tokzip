@@ -49,6 +49,70 @@ func TestAutomaticNetworkMode(test *testing.T) {
 	}
 }
 
+func TestAutomaticModeAfterTransientCostFailure(test *testing.T) {
+	detector := &Detector{overridePath: filepath.Join(test.TempDir(), "mode.override")}
+	for _, sample := range []struct {
+		name, profile, cost, tcp string
+		wantMode                 Mode
+		wantCost                 string
+	}{
+		{"hotspot", "Hotspot", "Fixed", "1000", ModeMetered, "Fixed"},
+		{"interface timeout", "", "", "", ModeMetered, "Fixed"},
+		{"profile timeout", "Hotspot", "", "1000", ModeMetered, "Fixed"},
+		{"unknown cost", "Hotspot", "Unknown", "1000", ModeMetered, "Fixed"},
+		{"satellite wins", "Hotspot", "Fixed", "2000", ModeSatellite, "Fixed"},
+		{"satellite not inherited", "Hotspot", "Unknown", "", ModeMetered, "Fixed"},
+		{"unrestricted", "Hotspot", "Unrestricted", "1000", ModeBypass, "Unrestricted"},
+		{"unrestricted clears grace", "Hotspot", "Unknown", "1000", ModeBypass, "Unknown"},
+		{"hotspot again", "Hotspot", "Fixed", "1000", ModeMetered, "Fixed"},
+		{"different profile", "Office", "", "1000", ModeBypass, "Unknown"},
+		{"change clears grace", "", "", "", ModeBypass, "Unknown"},
+	} {
+		detector.netsh = func(ctx context.Context, args ...string) ([]byte, error) {
+			switch strings.Join(args, " ") {
+			case "int tcp show global":
+				return []byte("RTO: " + sample.tcp), nil
+			case "wlan show interfaces":
+				if sample.profile != "" {
+					return []byte("Profile: " + sample.profile), nil
+				}
+			case "wlan show profile name=" + sample.profile:
+				if sample.cost != "" {
+					return []byte("Cost: " + sample.cost), nil
+				}
+			}
+			return nil, context.DeadlineExceeded
+		}
+		detector.Refresh()
+		if status := detector.Status(); status.EffectiveMode != sample.wantMode || status.WlanCost != sample.wantCost {
+			test.Errorf("%s: got %+v, want %s/%s", sample.name, status, sample.wantMode, sample.wantCost)
+		}
+	}
+}
+
+func TestFixedCostGraceExpiresFromLastSuccess(test *testing.T) {
+	var detector Detector
+	start := time.Now()
+	for _, sample := range []struct {
+		seconds    time.Duration
+		cost, want string
+	}{
+		{0, "Fixed", "Fixed"},
+		{5, "", "Fixed"},
+		{15, "Unknown", "Fixed"},
+		{20, "Unknown", "Unknown"},
+		{25, "Fixed", "Fixed"},
+		{35, "Fixed", "Fixed"},
+		{45, "Unknown", "Fixed"},
+		{55, "", "Unknown"},
+	} {
+		got := detector.effectiveCost(sample.cost, "Hotspot", start.Add(sample.seconds*time.Second))
+		if got != sample.want {
+			test.Errorf("at %d seconds got %q, want %q", sample.seconds, got, sample.want)
+		}
+	}
+}
+
 func TestManualOverrideSupersedesInFlightProbe(test *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})

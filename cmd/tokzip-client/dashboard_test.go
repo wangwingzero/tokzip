@@ -344,6 +344,126 @@ assert.match(get('liveText').textContent, /实时/);
 `)
 }
 
+func TestDashboardRelayDialAndProxyDetection(test *testing.T) {
+	runDashboardScript(test, `
+await tick();
+Object.assign(stats, {active_relay: 'test-relay', relay_dial: 'direct', upstream_direct: false,
+  proxy_detection_enabled: false, active_proxy_host: 'stale.example', direct_small_requests: 1,
+  recent: [{path: '/responses', status: 200, via: 'direct-small'}]});
+await fireTimer();
+assert.equal(get('relayVal').textContent, 'test-relay');
+assert.match(get('relayDialVal').textContent, /直连.*不随节点切换/);
+assert.equal(get('proxyHostVal').textContent, '未启用');
+assert.match(get('healthSub1').textContent, /小包.*中继.*1/);
+const small = get('reqTbody').children[0].children[0].children[1].children[0];
+assert.match(small.textContent, /小包.*中继/);
+assert.doesNotMatch(small.textContent, /直连/);
+assert.match(small.title, /direct-small.*上游/);
+Object.assign(stats, {relay_dial: 'socks5', upstream_direct: true, proxy_detection_enabled: true, active_proxy_host: 'proxy.example'});
+await fireTimer();
+assert.equal(get('relayDialVal').textContent, 'SOCKS5');
+assert.equal(get('proxyHostVal').textContent, 'proxy.example');
+stats.active_proxy_host = '';
+await fireTimer();
+assert.match(get('proxyHostVal').textContent, /待识别|尚未识别/);
+Object.assign(stats, {relay_dial: '', active_relay: '', effective_mode: 'bypass'});
+await fireTimer();
+assert.equal(get('relayDialVal').textContent, '—');
+assert.equal(get('relayVal').textContent, '未选用');
+delete stats.relay_dial;
+delete stats.proxy_detection_enabled;
+Object.assign(stats, {active_relay: 'legacy', active_proxy_host: 'legacy.example'});
+await fireTimer();
+assert.equal(get('proxyHostVal').textContent, 'legacy.example');
+assert.equal(get('relayDialVal').textContent, '未提供');
+stats.active_proxy_host = '';
+await fireTimer();
+assert.equal(get('proxyHostVal').textContent, '未提供');
+`)
+}
+
+func TestDashboardRelayFallbackDial(test *testing.T) {
+	runDashboardScript(test, `
+await tick();
+Object.assign(stats, {relay_dial: 'direct', relay_fallback_enabled: true, relay_fallback_active: false});
+await fireTimer();
+assert.equal(get('relayDialVal').textContent, '直连优先');
+stats.relay_fallback_active = true;
+await fireTimer();
+assert.equal(get('relayDialVal').textContent, '上次拨号经备用 SOCKS5');
+stats.relay_fallback_enabled = false;
+await fireTimer();
+assert.equal(get('relayDialVal').textContent, '直连 · 不随节点切换');
+Object.assign(stats, {relay_dial: 'socks5', relay_fallback_enabled: true});
+await fireTimer();
+assert.equal(get('relayDialVal').textContent, 'SOCKS5');
+stats.active_relay = '';
+await fireTimer();
+assert.equal(get('relayDialVal').textContent, '—');
+`)
+}
+
+func TestDashboardRetiresHealthAfterEgressChange(test *testing.T) {
+	runDashboardScript(test, `
+await tick();
+Object.assign(stats, {relay_dial: 'direct', relay_fallback_enabled: true, relay_fallback_active: false,
+  proxy_detection_enabled: true, active_proxy_host: 'first.example'});
+Object.assign(relay, {ok: false, error: 'old route failed'});
+get('btnHealth').click();
+await tick();
+assert.equal(get('hzMetaSub').textContent, 'old route failed');
+const before = healthCount();
+stall = '/relay-health';
+stats.relay_fallback_active = true;
+await fireTimer();
+assert.doesNotMatch(get('hzMetaSub').textContent, /old route failed/);
+assert.equal(healthCount(), before + 1);
+const previousProbe = stalledSignal;
+stats.active_proxy_host = 'second.example';
+stall = '';
+relay.ok = true;
+await fireTimer();
+assert.equal(previousProbe.aborted, true);
+assert.equal(healthCount(), before + 2);
+assert.match(get('hzCacheMain').textContent, /24/);
+await fireTimer();
+assert.equal(healthCount(), before + 2);
+`)
+}
+
+func TestDashboardPassthroughBytesSeparateFromHTTPSamples(test *testing.T) {
+	runDashboardScript(test, `
+await tick();
+Object.assign(stats, {total_requests: 0, effective_mode: 'bypass', active_relay: '', passthrough_conns: 4,
+  passthrough_up_bytes: 2048, passthrough_down_bytes: 1048576, total_raw_bytes: 0, total_wire_bytes: 0});
+await fireTimer();
+assert.equal(get('passCount').textContent, '4');
+assert.equal(get('passUp').textContent, '2.0 KB');
+assert.equal(get('passDown').textContent, '1.00 MB');
+assert.match(get('savedPctVal').textContent, /透传/);
+assert.doesNotMatch(get('savedPctVal').textContent, /%/);
+assert.doesNotMatch(get('rawWireSub').textContent, /KB|MB/);
+assert.equal(get('tableCount').textContent, '0 / 0 条');
+const empty = get('reqTbody').children[0].children[0].textContent;
+assert.match(empty, /透传.*4.*明细/);
+assert.doesNotMatch(empty, /只统计连接数/);
+Object.assign(stats, {total_requests: 1, total_raw_bytes: 1024, total_wire_bytes: 512, saved_bytes: 512, saved_percent: 50});
+await fireTimer();
+assert.equal(get('savedPctVal').textContent, '50.0%');
+assert.equal(get('savedMbVal').textContent, '512 B');
+assert.equal(get('passUp').textContent, '2.0 KB');
+stats.passthrough_down_bytes = 0;
+await fireTimer();
+assert.equal(get('passDown').textContent, '0 B');
+delete stats.passthrough_down_bytes;
+delete stats.passthrough_up_bytes;
+await fireTimer();
+assert.equal(get('passUp').textContent, '—');
+assert.equal(get('passDown').textContent, '—');
+assert.equal(get('passCount').textContent, '4');
+`)
+}
+
 func TestDashboardStaleHealth(test *testing.T) {
 	runDashboardScript(test, `
 await tick();

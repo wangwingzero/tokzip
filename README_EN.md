@@ -24,6 +24,10 @@ TokZip reduces repeated uploads of long conversations, code and files, especiall
 3. **Check savings.** Send two long requests with repeated context in one conversation. Confirm successful replies, new accelerated requests and fresh chunk hits on the second turn. Live connections and cumulative relay counters alone cannot show which CLI used the gateway.
 4. **Pause or resume.** `-hub <hub.json> -pause` writes a `hub.json.paused` marker, keeps local proxies available, forwards new connections unchanged and restores only the Magpie proxy setting still managed by Hub. Background startup respects the marker. Reopening the desktop shortcut (`-open`) resumes acceleration. The dashboard's pause-refresh control affects page updates only.
 
+The dashboard separately counts established passthrough tunnels and live bytes in each direction. Encrypted passthrough produces no HTTP records and contributes nothing to reported savings. The relay dial setting describes the connection to the relay. Proxy detection helps select a relay by the configured upstream node.
+
+In Windows auto mode, a failed cost probe preserves the last confirmed metered state for up to 20 seconds. A different Wi-Fi profile or an explicit new cost takes effect immediately. Direct relays can opt into a [SOCKS5 fallback](AI_DEPLOY.md#relay-fallback).
+
 In the standalone Windows monitor, press `A` to launch the target GUI or `Q` to close only the monitor. `-MonitorOnly` hides `A`. See the [standalone instructions](AI_DEPLOY.md#entrypoints) for CLIs, Store apps, macOS and Linux.
 
 ## Set up Windows Hub

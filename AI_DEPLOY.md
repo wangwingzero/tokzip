@@ -205,6 +205,7 @@ Copy-Item -LiteralPath '.\configs\hub.example.json' -Destination "$HubDir\hub.js
 - Hub 管理端口和所有通道的 `listen_addr`、`admin_addr` 只允许 `127.0.0.1`，端口不能重复。两通道共需五个不同的本机端口。不要同时启动占用相同端口或目录的旧客户端。迁移时先确认归属，由用户在合适时间退出冲突实例，或改用独立目录和空闲端口。
 - `magpie_cli` 可省略，最多一个通道配置。填写支持官方代理设置接口的 `magpie.com`、`magpie.exe` 或 `magpie` 的本地绝对路径。Hub 通过 `settings get proxy` 检查原值，仅在为空时用 `settings set proxy` 填入本通道的 SOCKS5 地址。Hub 通过清单旁的 `hub.json.magpie` 记录归属，保留已有第三方设置。可选 `start_tray: true` 在确认网关未运行时尝试启动 Magpie 托盘。该集成不改系统代理、IDE 文件、Agent 的 API 基址或解密域。无需让 Agent 到本地网关的回环连接再经一次代理。
 - `auto_broadband` 按通道选择。仅在普通宽带的 `auto` 模式下、`match_hosts` 未匹配任何节点时，才允许使用同时标有 `default: true` 和 `broadband_dedup: true` 的中继。保留手动覆盖值。详见第 4.2 节。
+- <a id="relay-fallback"></a>**可选的中继备用路径**。在通道的 `config.json` 中指定已有的 `upstream_socks5` 地址，并在需要的 `relays[]` 条目内同时设置 `"direct_relay": true` 和 `"socks5_fallback": true`。每次新建连接优先直连，直连 TCP 或 TLS 建连出现网络错误或超过 4 秒时，才经该 SOCKS5 上游连接同一中继。两条路径均校验原证书指纹。指纹不符、HTTP 错误、已发送的请求均不会触发此切换。默认关闭，`upstream_socks5` 为 `direct` 时无备用路径。看板展示上次成功拨号使用的路径，已有长连接可继续使用此前的路径。
 
 #### 交付桌面入口与可选登录自启
 

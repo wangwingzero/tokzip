@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -174,7 +175,7 @@ func TestHubHealthRefreshPreservesLastSample(test *testing.T) {
 	}
 	app := NewClientApp(settings, nil)
 	old := &RelayHealthResponse{CheckedAt: time.Now().Add(-time.Minute).Format(time.RFC3339)}
-	channel := &hubChannel{app: app, health: old}
+	channel := &hubChannel{app: app, health: &hubRouteHealth{app: app, result: old}}
 	if status := channel.snapshot(test.Context()); status.Health != old {
 		test.Fatal("old result disappeared during refresh")
 	}
@@ -187,4 +188,112 @@ func TestHubHealthRefreshPreservesLastSample(test *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	test.Fatal("health refresh was not published")
+}
+
+func hubTestRelay(test *testing.T, transport roundTripFunc) *ClientApp {
+	test.Helper()
+	settings := Config{OverridePath: filepath.Join(test.TempDir(), "mode.override"), RelayURL: "https://relay.test/v1/relay"}
+	if err := os.WriteFile(settings.OverridePath, []byte("metered"), 0o600); err != nil {
+		test.Fatal(err)
+	}
+	app := NewClientApp(settings, nil)
+	app.defaultRelay.fastClient = &http.Client{Transport: transport}
+	return app
+}
+
+func awaitHubHealth(test *testing.T, channel *hubChannel) *RelayHealthResponse {
+	test.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if result := channel.snapshot(test.Context()).Health; result != nil {
+			return result
+		}
+		time.Sleep(time.Millisecond)
+	}
+	test.Fatal("no relay health result")
+	return nil
+}
+
+func TestHubHealthFollowsProxyAndSelectedRelay(test *testing.T) {
+	probes := make(chan string, 16)
+	transport := func(request *http.Request) (*http.Response, error) {
+		probes <- request.URL.Path
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	}
+	app := hubTestRelay(test, transport)
+	channel := &hubChannel{}
+	channel.setApp(app, "")
+	app.setActiveProxyHost("one.test")
+	first := awaitHubHealth(test, channel)
+	for range 10 {
+		if channel.snapshot(test.Context()).Health != first {
+			test.Fatal("unchanged route discarded a fresh sample")
+		}
+	}
+	app.setActiveProxyHost("two.test")
+	if channel.snapshot(test.Context()).Health != nil {
+		test.Fatal("previous proxy sample shown after exit changed")
+	}
+	second := awaitHubHealth(test, channel)
+	if second == first || second.ActiveRelay != "default" {
+		test.Fatal("missing fresh sample for the same relay on the new proxy")
+	}
+	if err := app.detector.SetOverride("bypass"); err != nil {
+		test.Fatal(err)
+	}
+	if channel.snapshot(test.Context()).Health != nil || awaitHubHealth(test, channel).ActiveRelay != "" {
+		test.Fatal("selected relay changed without refreshing the sample")
+	}
+	replacement := hubTestRelay(test, transport)
+	replacement.setActiveProxyHost("two.test")
+	if err := replacement.detector.SetOverride("bypass"); err != nil {
+		test.Fatal(err)
+	}
+	channel.setApp(replacement, "")
+	if channel.snapshot(test.Context()).Health != nil || awaitHubHealth(test, channel).ActiveRelay != "" {
+		test.Fatal("sample survived instance replacement")
+	}
+	if len(probes) != 4 {
+		test.Fatalf("got %d probes for four distinct routes", len(probes))
+	}
+}
+
+func TestHubHealthCancelsOldProbeOnProxyChange(test *testing.T) {
+	started := make(chan context.Context, 2)
+	release := make(chan struct{})
+	defer close(release)
+	app := hubTestRelay(test, func(request *http.Request) (*http.Response, error) {
+		started <- request.Context()
+		select {
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		case <-release:
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	})
+	channel := &hubChannel{}
+	channel.setApp(app, "")
+	app.setActiveProxyHost("one.test")
+	channel.snapshot(test.Context())
+	var previous context.Context
+	select {
+	case previous = <-started:
+	case <-time.After(2 * time.Second):
+		test.Fatal("first probe did not start")
+	}
+	app.setActiveProxyHost("two.test")
+	channel.snapshot(test.Context())
+	select {
+	case <-previous.Done():
+	case <-time.After(time.Second):
+		test.Fatal("superseded probe left running")
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		test.Fatal("new route was blocked by the old probe")
+	}
+	if result := channel.snapshot(test.Context()).Health; result != nil {
+		test.Fatal("published the failed old probe for the new exit")
+	}
 }

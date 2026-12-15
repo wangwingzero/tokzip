@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -49,6 +50,7 @@ type RelayProfile struct {
 	RelayCertSHA256 string   `json:"relay_cert_sha256"`
 	BroadbandDedup  bool     `json:"broadband_dedup"`
 	DirectRelay     bool     `json:"direct_relay,omitempty"`
+	SOCKS5Fallback  bool     `json:"socks5_fallback,omitempty"`
 	Default         bool     `json:"default,omitempty"`
 }
 
@@ -77,6 +79,7 @@ type relayRuntime struct {
 	fastClient   *http.Client
 	bulkClient   *http.Client
 	circuitUntil atomic.Int64
+	viaFallback  atomic.Bool
 }
 
 type ReqSummary struct {
@@ -133,6 +136,8 @@ type ClientApp struct {
 	streamErrors    atomic.Int64
 	uncertainReqs   atomic.Int64
 	passthroughCnt  atomic.Int64
+	passthroughUp   atomic.Int64
+	passthroughDown atomic.Int64
 	totalRawBytes   atomic.Int64
 	totalWireBytes  atomic.Int64
 	downRawBytes    atomic.Int64
@@ -261,7 +266,33 @@ func readConfig(path string, optional bool) (Config, error) {
 	if cfg == nil {
 		return Config{}, errors.New("config must be a JSON object")
 	}
+	if err := validateRelayURLs(*cfg); err != nil {
+		return Config{}, err
+	}
 	return *cfg, nil
+}
+
+func validateRelayURLs(cfg Config) error {
+	check := func(raw, label string) error {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Scheme, "https") {
+			return fmt.Errorf("%s must use an https URL", label)
+		}
+		return nil
+	}
+	if err := check(cfg.RelayURL, "relay_url"); err != nil {
+		return err
+	}
+	for index, relay := range cfg.Relays {
+		if err := check(relay.RelayURL, fmt.Sprintf("relays[%d].relay_url", index)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func resolveCertDir(flagDir, cfgDir string) (string, error) {
@@ -447,7 +478,16 @@ func preserveRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-func buildRelayClient(prof RelayProfile, upstreamSOCKS5 string) *http.Client {
+func (profile RelayProfile) dialsDirect(upstream string) bool {
+	return profile.DirectRelay || isDirectUpstream(upstream)
+}
+
+func (profile RelayProfile) allowsFallback(upstream string) bool {
+	return profile.DirectRelay && profile.SOCKS5Fallback && upstream != "" && !isDirectUpstream(upstream)
+}
+
+func (relay *relayRuntime) buildClient(upstreamSOCKS5 string) *http.Client {
+	prof := relay.profile
 	expectedFP := strings.ToLower(strings.TrimSpace(prof.RelayCertSHA256))
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{
@@ -464,7 +504,9 @@ func buildRelayClient(prof RelayProfile, upstreamSOCKS5 string) *http.Client {
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 	}
-	if prof.DirectRelay || isDirectUpstream(upstreamSOCKS5) {
+	if prof.allowsFallback(upstreamSOCKS5) {
+		tr.DialTLSContext = relay.directThenSOCKS5(tr, upstreamSOCKS5)
+	} else if prof.dialsDirect(upstreamSOCKS5) {
 		tr.DialContext = (&net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -511,9 +553,9 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 			profile:      prof,
 			known:        protocol.NewKnownSetWithTTL(131072, 4*time.Hour),
 			knownRecipes: protocol.NewRecipeCache(256, 4*time.Hour),
-			fastClient:   buildRelayClient(prof, cfg.UpstreamSOCKS5),
-			bulkClient:   buildRelayClient(prof, cfg.UpstreamSOCKS5),
 		}
+		rt.fastClient = rt.buildClient(cfg.UpstreamSOCKS5)
+		rt.bulkClient = rt.buildClient(cfg.UpstreamSOCKS5)
 		app.relays = append(app.relays, rt)
 		if prof.Default && app.defaultRelay == nil {
 			app.defaultRelay = rt
@@ -702,9 +744,17 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 	effMode, selRelay := a.selectRoute(st)
 	proxyHost := a.activeProxyHost()
 	activeRelayName := ""
+	relayDial := ""
+	var fallbackEnabled, fallbackActive bool
 	cbRemaining := int64(0)
 	if selRelay != nil {
 		activeRelayName = selRelay.profile.Name
+		relayDial = "socks5"
+		if selRelay.profile.dialsDirect(a.cfg.UpstreamSOCKS5) {
+			relayDial = "direct"
+		}
+		fallbackEnabled = selRelay.profile.allowsFallback(a.cfg.UpstreamSOCKS5)
+		fallbackActive = fallbackEnabled && selRelay.viaFallback.Load()
 		if rem := time.Until(time.Unix(0, selRelay.circuitUntil.Load())); rem > 0 {
 			cbRemaining = int64(rem.Seconds())
 		}
@@ -777,7 +827,11 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		"mode":                    st,
 		"effective_mode":          effMode,
 		"active_proxy_host":       proxyHost,
+		"proxy_detection_enabled": strings.TrimSpace(a.cfg.V2RayConfigPath) != "",
 		"active_relay":            activeRelayName,
+		"relay_dial":              relayDial,
+		"relay_fallback_enabled":  fallbackEnabled,
+		"relay_fallback_active":   fallbackActive,
 		"auto_broadband":          a.cfg.AutoBroadband,
 		"broadband_min_bytes":     a.cfg.BroadbandMinBytes,
 		"relay_healthy":           cbRemaining == 0,
@@ -802,6 +856,8 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		"uncertain_requests":      a.uncertainReqs.Load(),
 		"image_slim_enabled":      a.cfg.ImageSlimEnabled,
 		"passthrough_conns":       a.passthroughCnt.Load(),
+		"passthrough_up_bytes":    a.passthroughUp.Load(),
+		"passthrough_down_bytes":  a.passthroughDown.Load(),
 		"total_raw_bytes":         raw,
 		"total_wire_bytes":        wire,
 		"saved_bytes":             savedBytes,
@@ -879,14 +935,12 @@ func (a *ClientApp) handleConn(ctx context.Context, c net.Conn) {
 	relayUp := relay != nil && time.Now().UnixNano() >= relay.circuitUntil.Load()
 
 	if targetPort != 443 || a.ca == nil || !a.allowedDomains.Allows(targetHost) || effMode == netdetect.ModeBypass || !relayUp {
-		a.passthroughCnt.Add(1)
 		a.passthrough(ctx, c, br, peekedPrefix, target)
 		return
 	}
 
 	leafCert, err := a.ca.CertForDomain(targetHost)
 	if err != nil {
-		a.passthroughCnt.Add(1)
 		a.passthrough(ctx, c, br, peekedPrefix, target)
 		return
 	}
@@ -1327,6 +1381,17 @@ func (a *ClientApp) recordHistory(s ReqSummary) {
 	}
 }
 
+type tunnelWriter struct {
+	destination io.Writer
+	count       *atomic.Int64
+}
+
+func (writer tunnelWriter) Write(data []byte) (int, error) {
+	written, err := writer.destination.Write(data)
+	writer.count.Add(int64(written))
+	return written, err
+}
+
 func (a *ClientApp) passthrough(parent context.Context, c net.Conn, br *bufio.Reader, prefix []byte, target string) {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	var (
@@ -1344,11 +1409,12 @@ func (a *ClientApp) passthrough(parent context.Context, c net.Conn, br *bufio.Re
 		return
 	}
 	defer up.Close()
+	a.passthroughCnt.Add(1)
 	stopClose := context.AfterFunc(parent, func() { _ = up.Close() })
 	defer stopClose()
 	errc := make(chan error, 2)
-	copyHalf := func(dst net.Conn, src io.Reader) {
-		_, copyErr := io.Copy(dst, src)
+	copyHalf := func(dst net.Conn, src io.Reader, count *atomic.Int64) {
+		_, copyErr := io.Copy(tunnelWriter{dst, count}, src)
 		if copyErr == nil {
 			if writer, ok := dst.(interface{ CloseWrite() error }); ok {
 				copyErr = writer.CloseWrite()
@@ -1356,8 +1422,8 @@ func (a *ClientApp) passthrough(parent context.Context, c net.Conn, br *bufio.Re
 		}
 		errc <- copyErr
 	}
-	go copyHalf(up, io.MultiReader(bytes.NewReader(prefix), br))
-	go copyHalf(c, up)
+	go copyHalf(up, io.MultiReader(bytes.NewReader(prefix), br), &a.passthroughUp)
+	go copyHalf(c, up, &a.passthroughDown)
 	if err := <-errc; err != nil {
 		return
 	}

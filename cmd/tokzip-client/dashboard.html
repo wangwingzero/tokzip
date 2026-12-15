@@ -53,6 +53,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
+    min-width: 0;
   }
   .brand h1 {
     margin: 0;
@@ -110,6 +111,7 @@
     color: var(--text);
     font-family: var(--mono);
     font-weight: 600;
+    overflow-wrap: anywhere;
   }
   .badge.ok strong { color: #4ade80; }
   .badge.warn strong { color: #fbbf24; }
@@ -168,7 +170,7 @@
   }
   .grid {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 12px;
     margin-bottom: 14px;
   }
@@ -197,7 +199,7 @@
   }
   .relay-metrics dt { color: var(--muted); font-size: 12px; }
   .relay-metrics dd { font: 600 16px var(--mono); margin: 4px 0 0; }
-  @media (max-width: 1120px) {
+  @media (max-width: 1320px) {
     .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .relay-grid { grid-template-columns: 1.3fr 1fr; }
     .relay-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -456,7 +458,8 @@
       <span class="badge info">模式 <strong id="modeVal">-</strong></span>
       <span id="slimModeBadge" class="badge">图片瘦身 <strong id="slimModeVal">未知</strong></span>
       <span class="badge">中继 <strong id="relayVal">-</strong></span>
-      <span class="badge">上游出口 <strong id="proxyHostVal">-</strong></span>
+      <span class="badge info">中继拨号 <strong id="relayDialVal">—</strong></span>
+      <span class="badge">节点识别 <strong id="proxyHostVal">—</strong></span>
       <span id="failBadge" class="badge ok">Fail-Open <strong id="failVal">0</strong></span>
     </div>
     <div class="controls">
@@ -481,7 +484,7 @@
   <div class="section-heading"><h2>本机客户端</h2><span>本次启动以来的统计 · 每 2 秒刷新</span></div>
   <div class="grid">
     <div class="card">
-      <div class="card-title"><span>本机上行节省</span><span id="reqCountTag" class="mono">—</span></div>
+      <div class="card-title"><span>HTTP 上行节省</span><span id="reqCountTag" class="mono">—</span></div>
       <div class="card-main green"><span id="savedMbVal">—</span><span id="savedPctVal" class="sub-big"></span></div>
       <div class="card-sub">
         <div>等效上行 <span id="ampVal">—</span></div>
@@ -521,12 +524,20 @@
       <div class="card-title"><span>本机路由与回退</span><span id="ttfbAvgTag" class="mono">TTFB —</span></div>
       <div id="healthMain" class="card-main">—</div>
       <div class="card-sub">
-        <div id="healthSub1">Fail-Open: 0 | 直通小包: 0</div>
+        <div id="healthSub1">Fail-Open 0 | 小包跳过中继 0</div>
         <div id="anomalySub">流错误: — | 结果不确定: —</div>
-        <div id="healthSub2">零解密透传: 0 | RTO: -ms</div>
+        <div id="healthSub2">RTO —</div>
       </div>
     </div>
 
+    <div class="card">
+      <div class="card-title"><span>未解密透传</span></div>
+      <div class="card-main"><span id="passCount">—</span><span class="sub-big">个连接</span></div>
+      <div class="card-sub">
+        <div>上行 <span id="passUp">—</span> · 下行 <span id="passDown">—</span></div>
+        <div>不计入 HTTP 节省和请求明细</div>
+      </div>
+    </div>
   </div>
 
   <div class="section-heading"><h2>中继累计</h2><span>中继服务启动以来所有客户端的上行统计 · 约每 30 秒体检</span></div>
@@ -558,7 +569,7 @@
       <div class="toolbar-left">
         <button type="button" class="filter-btn active" data-filter="all">全部</button>
         <button type="button" class="filter-btn" data-filter="accel-inf">仅加速推理</button>
-        <button type="button" class="filter-btn" data-filter="direct">直通小包</button>
+        <button type="button" class="filter-btn" data-filter="direct">小包跳过中继</button>
         <button type="button" class="filter-btn" data-filter="error">异常</button>
       </div>
       <div class="toolbar-right">
@@ -717,8 +728,17 @@
       el("modeSelect").value = ov;
     }
 
-    el("relayVal").textContent = d.active_relay || "直通";
-    el("proxyHostVal").textContent = d.active_proxy_host || (d.upstream_direct ? "direct" : "未识别");
+    el("relayVal").textContent = d.active_relay || "未选用";
+    var dial = "未提供";
+    if (!d.active_relay || d.relay_dial === "") dial = "—";
+    else if (d.relay_dial === "direct" && d.relay_fallback_enabled) {
+      dial = d.relay_fallback_active ? "上次拨号经备用 SOCKS5" : "直连优先";
+    }
+    else if (d.relay_dial === "direct") dial = "直连 · 不随节点切换";
+    else if (d.relay_dial === "socks5") dial = "SOCKS5";
+    el("relayDialVal").textContent = dial;
+    el("proxyHostVal").textContent = d.proxy_detection_enabled === false ? "未启用" :
+      d.active_proxy_host || (d.proxy_detection_enabled ? "尚未识别" : "未提供");
 
     var failCnt = Number(d.fail_open_requests) || 0;
     el("failVal").textContent = String(failCnt);
@@ -729,10 +749,14 @@
     var savedBytes = Number(d.saved_bytes) || 0;
     var savedPct = Number(d.saved_percent) || 0;
     var hasUpload = raw > 0;
+    var hasPass = d.passthrough_conns > 0 || d.passthrough_up_bytes > 0 || d.passthrough_down_bytes > 0;
+    el("passCount").textContent = String(d.passthrough_conns ?? "—");
+    el("passUp").textContent = Number.isFinite(d.passthrough_up_bytes) ? fmtBytes(d.passthrough_up_bytes) : "—";
+    el("passDown").textContent = Number.isFinite(d.passthrough_down_bytes) ? fmtBytes(d.passthrough_down_bytes) : "—";
 
     el("reqCountTag").textContent = "加速 " + (d.accelerated_requests || 0) + " / " + (d.total_requests || 0) + " 次";
     el("savedMbVal").textContent = hasUpload ? fmtBytes(savedBytes) : "—";
-    el("savedPctVal").textContent = hasUpload ? savedPct.toFixed(1) + "%" : "暂无上行样本";
+    el("savedPctVal").textContent = hasUpload ? savedPct.toFixed(1) + "%" : hasPass ? "暂无样本，透传另计" : "暂无上行样本";
     el("ampVal").textContent = hasUpload && wire > 0 ? (raw / wire).toFixed(2) + "x" : "—";
     el("rawWireSub").textContent = "原始 " + fmtBytes(raw) + " → 实传 " + fmtBytes(wire);
 
@@ -776,10 +800,10 @@
       healthMain.className = "card-main amber";
     }
     el("ttfbAvgTag").textContent = "均TTFB " + (d.total_requests > 0 ? (Number(d.avg_ttfb_ms) || 0).toFixed(0) + "ms" : "—");
-    el("healthSub1").textContent = "Fail-Open: " + failCnt + " | 直通小包: " + (d.direct_small_requests || 0);
+    el("healthSub1").textContent = "Fail-Open " + failCnt + " | 小包跳过中继 " + (d.direct_small_requests || 0);
     el("anomalySub").textContent = "流错误: " + (d.stream_errors ?? "—") + " | 结果不确定: " + (d.uncertain_requests ?? "—");
     el("anomalySub").style.color = d.stream_errors > 0 || d.uncertain_requests > 0 ? "#fbbf24" : "";
-    el("healthSub2").textContent = "零解密透传: " + (d.passthrough_conns || 0) + " | RTO: " + (modeObj.initial_rto_ms || "-") + "ms";
+    el("healthSub2").textContent = "RTO " + (modeObj.initial_rto_ms ? modeObj.initial_rto_ms + "ms" : "—");
 
     renderTable(d);
   }
@@ -796,7 +820,7 @@
     var mode = stats.effective_mode || (stats.mode && stats.mode.effective_mode);
     var route = mode === "bypass" ? "当前为旁路（bypass），新连接不生成 HTTP 明细。" : "";
     if (stats.passthrough_conns > 0) {
-      return route + "本机已透传 " + stats.passthrough_conns + " 个连接，未解密的连接只统计连接数。";
+      return route + "本机已透传 " + stats.passthrough_conns + " 个连接，未解密，无法生成请求明细。";
     }
     return route + "本次启动后尚未观察到请求或透传连接，请确认应用已接入此客户端并发起新请求。";
   }
@@ -846,7 +870,9 @@
       var tdVia = document.createElement("td");
       var via = r.via || "relay";
       var viaCls = via.indexOf("relay:") === 0 ? "relay" : (via === "fail-open" || via.indexOf("err") !== -1 ? "fail" : "direct");
-      tdVia.appendChild(makeTag(via, viaCls));
+      var routeTag = makeTag(isDirectSmall(r) ? "小包跳过中继" : via, viaCls);
+      if (isDirectSmall(r)) routeTag.title = "direct-small · 沿用原上游";
+      tdVia.appendChild(routeTag);
       if (r.lane) tdVia.appendChild(makeTag(r.lane, ""));
       if (r.mode) tdVia.appendChild(makeTag(r.mode, ""));
       tr.appendChild(tdVia);
@@ -1087,10 +1113,14 @@
       if (!stats || !(stats.effective_mode || (stats.mode && stats.mode.effective_mode))) throw new Error("无效的客户端状态");
       var changed = contextChanged(latestStats, stats);
       var relayChanged = latestStats && latestStats.active_relay !== stats.active_relay;
+      var egressChanged = latestStats && (latestStats.relay_dial !== stats.relay_dial ||
+        latestStats.active_proxy_host !== stats.active_proxy_host ||
+        latestStats.relay_fallback_enabled !== stats.relay_fallback_enabled ||
+        latestStats.relay_fallback_active !== stats.relay_fallback_active);
       if (!online) setActionMsg("");
       online = true;
       renderStats(stats);
-      if (changed || relayChanged) resetRelayHealth();
+      if (changed || relayChanged || egressChanged) resetRelayHealth();
       if (changed || (relayChanged && !verifyingMode)) {
         verifyingMode = "";
         el("modeSelect").value = (stats.mode && stats.mode.override) || "auto";

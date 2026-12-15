@@ -24,6 +24,7 @@ const (
 	defaultRTO                 = 1000
 	unknownCost                = "Unknown"
 	probeTimeout               = 1500 * time.Millisecond
+	fixedCostGrace             = 20 * time.Second
 )
 
 type Status struct {
@@ -40,6 +41,8 @@ type Detector struct {
 	mu           sync.RWMutex
 	generation   uint64
 	status       Status
+	fixedUntil   time.Time
+	fixedProfile string
 }
 
 type netshCommand func(context.Context, ...string) ([]byte, error)
@@ -116,6 +119,23 @@ func (detector *Detector) Refresh() {
 	_ = detector.update("")
 }
 
+func (detector *Detector) effectiveCost(cost, profile string, now time.Time) string {
+	if cost == "Fixed" {
+		detector.fixedUntil = now.Add(fixedCostGrace)
+		detector.fixedProfile = profile
+		return cost
+	}
+	if cost == "" || strings.EqualFold(cost, unknownCost) || cost == "未知" {
+		if now.Before(detector.fixedUntil) && (profile == "" || profile == detector.fixedProfile) {
+			return "Fixed"
+		}
+		cost = unknownCost
+	}
+	detector.fixedUntil = time.Time{}
+	detector.fixedProfile = ""
+	return cost
+}
+
 func (detector *Detector) update(override string) error {
 	detector.mu.Lock()
 	if override == "" {
@@ -136,13 +156,15 @@ func (detector *Detector) update(override string) error {
 		generation := detector.generation
 		detector.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-		rto, cost = probeWindowsNetState(ctx, detector.netsh)
+		var profile string
+		rto, cost, profile = probeWindowsNetState(ctx, detector.netsh)
 		cancel()
 		detector.mu.Lock()
 		if detector.generation != generation {
 			detector.mu.Unlock()
 			return nil
 		}
+		cost = detector.effectiveCost(cost, profile, time.Now())
 		switch {
 		case rto >= 1500:
 			effective = ModeSatellite
@@ -179,10 +201,10 @@ func runNetsh(ctx context.Context, args ...string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
-func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cost string) {
+func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cost, name string) {
 	rto, cost = defaultRTO, unknownCost
 	if netsh == nil {
-		return rto, cost
+		return rto, cost, ""
 	}
 
 	if out, err := netsh(ctx, "int", "tcp", "show", "global"); err == nil {
@@ -194,26 +216,26 @@ func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cos
 	}
 
 	if ctx.Err() != nil {
-		return rto, cost
+		return rto, cost, ""
 	}
 	interfaces, err := netsh(ctx, "wlan", "show", "interfaces")
 	if err != nil || ctx.Err() != nil {
-		return rto, cost
+		return rto, cost, ""
 	}
 	profile := profileRe.FindSubmatch(interfaces)
 	if len(profile) != 2 {
 		profile = ssidRe.FindSubmatch(interfaces)
 	}
 	if len(profile) != 2 {
-		return rto, cost
+		return rto, cost, ""
 	}
-	name := strings.TrimSpace(string(profile[1]))
+	name = strings.TrimSpace(string(profile[1]))
 	if name == "" {
-		return rto, cost
+		return rto, cost, ""
 	}
 	output, err := netsh(ctx, "wlan", "show", "profile", "name="+name)
 	if err != nil {
-		return rto, cost
+		return rto, cost, name
 	}
 	if match := costRe.FindSubmatch(output); len(match) == 2 {
 		cost = string(match[1])
@@ -224,5 +246,5 @@ func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cos
 			cost = "Unrestricted"
 		}
 	}
-	return rto, cost
+	return rto, cost, name
 }

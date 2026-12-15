@@ -31,17 +31,24 @@ type clientHub struct {
 }
 
 type hubChannel struct {
-	profile  hubProfile
-	bridge   *magpieBridge
-	wakeup   chan struct{}
-	mu       sync.Mutex
-	app      *ClientApp
-	failure  string
-	gateway  string
-	health   *RelayHealthResponse
-	refresh  time.Time
-	checking bool
-	paused   bool
+	profile hubProfile
+	bridge  *magpieBridge
+	wakeup  chan struct{}
+	mu      sync.Mutex
+	app     *ClientApp
+	failure string
+	gateway string
+	health  *hubRouteHealth
+	paused  bool
+}
+
+type hubRouteHealth struct {
+	app     *ClientApp
+	relay   string
+	proxy   string
+	result  *RelayHealthResponse
+	refresh time.Time
+	cancel  context.CancelFunc
 }
 
 type hubStatus struct {
@@ -102,13 +109,20 @@ func (channel *hubChannel) notifyGateway() {
 	}
 }
 
+func (channel *hubChannel) clearHealthLocked() {
+	if channel.health != nil && channel.health.cancel != nil {
+		channel.health.cancel()
+	}
+	channel.health = nil
+}
+
 func (channel *hubChannel) setApp(app *ClientApp, failure string) {
 	channel.mu.Lock()
 	if app != nil {
 		app.hubPaused.Store(channel.paused || failure != "")
 	}
-	channel.app, channel.failure, channel.health = app, failure, nil
-	channel.refresh = time.Time{}
+	channel.app, channel.failure = app, failure
+	channel.clearHealthLocked()
 	channel.mu.Unlock()
 	channel.notifyGateway()
 }
@@ -121,8 +135,7 @@ func (hub *clientHub) refreshPause() {
 	for _, channel := range hub.channels {
 		channel.mu.Lock()
 		channel.paused = paused
-		channel.health = nil
-		channel.refresh = time.Time{}
+		channel.clearHealthLocked()
 		if channel.app != nil {
 			channel.app.hubPaused.Store(paused || channel.failure != "")
 		}
@@ -214,29 +227,49 @@ func (channel *hubChannel) snapshot(ctx context.Context) hubStatus {
 	status := hubStatus{Name: profile.Name, Agents: profile.Agents, ProxyPort: hubPort(profile.Config.ListenAddr)}
 	channel.mu.Lock()
 	app := channel.app
-	status.Error, status.Gateway, status.Health = channel.failure, channel.gateway, channel.health
-	if app != nil && !channel.paused && !channel.checking && time.Now().After(channel.refresh) && len(app.relays) != 0 {
-		channel.checking = true
-		go channel.checkHealth(ctx, app)
+	status.Error, status.Gateway = channel.failure, channel.gateway
+	if app != nil {
+		status.Stats = app.statsSnapshot(12)
+		if !channel.paused && len(app.relays) != 0 {
+			status.Health = channel.routeHealthLocked(ctx, app, status.Stats["active_relay"].(string), status.Stats["active_proxy_host"].(string))
+		}
 	}
 	channel.mu.Unlock()
 	if app != nil {
 		status.AdminURL = "http://" + profile.Config.AdminAddr + "/"
-		status.Stats = app.statsSnapshot(12)
 		status.Connections, status.UpstreamConnections = hubConnectionCounts(profile.ProcessNames, status.ProxyPort, hubPort(profile.Config.UpstreamSOCKS5))
 	}
 	return status
 }
 
-func (channel *hubChannel) checkHealth(ctx context.Context, app *ClientApp) {
-	result := app.relayHealth(ctx)
-	channel.mu.Lock()
-	channel.checking = false
-	if channel.app == app && !channel.paused && ctx.Err() == nil {
-		channel.health = &result
-		channel.refresh = time.Now().Add(30 * time.Second)
+func (channel *hubChannel) routeHealthLocked(ctx context.Context, app *ClientApp, relay, proxy string) *RelayHealthResponse {
+	state := channel.health
+	if state == nil || state.app != app || state.relay != relay || state.proxy != proxy {
+		channel.clearHealthLocked()
+		state = &hubRouteHealth{app: app, relay: relay, proxy: proxy}
+		channel.health = state
 	}
-	channel.mu.Unlock()
+	if state.cancel == nil && time.Now().After(state.refresh) && ctx.Err() == nil {
+		probe, cancel := context.WithCancel(ctx)
+		state.cancel = cancel
+		go channel.checkHealth(probe, state)
+	}
+	return state.result
+}
+
+func (channel *hubChannel) checkHealth(ctx context.Context, state *hubRouteHealth) {
+	result := state.app.relayHealth(ctx)
+	channel.mu.Lock()
+	defer channel.mu.Unlock()
+	if channel.health != state {
+		return
+	}
+	defer state.cancel()
+	state.cancel = nil
+	if ctx.Err() == nil && result.ActiveRelay == state.relay && state.app.activeProxyHost() == state.proxy {
+		state.result = &result
+		state.refresh = time.Now().Add(30 * time.Second)
+	}
 }
 
 func (hub *clientHub) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
