@@ -168,15 +168,43 @@
   }
   .grid {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 12px;
     margin-bottom: 14px;
   }
-  @media (max-width: 1320px) {
+  .section-heading {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    color: var(--muted);
+    font-size: 12px;
+    margin: 16px 2px 8px;
+  }
+  .section-heading h2 {
+    color: var(--text);
+    font-size: 14px;
+    margin: 0;
+  }
+  .relay-grid { grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); }
+  .relay-grid .card { border-color: #393456; overflow-wrap: anywhere; }
+  .relay-grid .card-title { font-size: 12px; color: #c4b5fd; }
+  .relay-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.5fr);
+    gap: 12px;
+    margin: 8px 0;
+  }
+  .relay-metrics dt { color: var(--muted); font-size: 12px; }
+  .relay-metrics dd { font: 600 16px var(--mono); margin: 4px 0 0; }
+  @media (max-width: 1120px) {
     .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .relay-grid { grid-template-columns: 1.3fr 1fr; }
+    .relay-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 780px) {
     .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .relay-grid { grid-template-columns: 1fr; }
   }
   @media (max-width: 520px) {
     .grid { grid-template-columns: 1fr; }
@@ -410,6 +438,11 @@
     text-align: center;
     padding: 28px;
     color: var(--muted);
+    white-space: normal;
+  }
+  @media (max-width: 840px) {
+    table:has(.empty-row) thead { display: none; }
+    .empty-row td { padding: 18px 14px; text-align: left; }
   }
 </style>
 </head>
@@ -440,18 +473,19 @@
       </div>
       <button id="btnPause" type="button">暂停刷新</button>
       <button id="btnRefresh" type="button">手动刷新</button>
-      <button id="btnHealth" type="button" class="primary" disabled>体检中继缓存 (/healthz)</button>
+      <button id="btnHealth" type="button" class="primary" disabled>立即体检中继</button>
       <span id="actionMsg" class="toast" role="status"></span>
     </div>
   </div>
 
+  <div class="section-heading"><h2>本机客户端</h2><span>本次启动以来的统计 · 每 2 秒刷新</span></div>
   <div class="grid">
     <div class="card">
-      <div class="card-title"><span>累计省流</span><span id="reqCountTag" class="mono">0 / 0 reqs</span></div>
-      <div class="card-main green"><span id="savedMbVal">0.00 MB</span><span id="savedPctVal" class="sub-big">0.0%</span></div>
+      <div class="card-title"><span>本机上行节省</span><span id="reqCountTag" class="mono">—</span></div>
+      <div class="card-main green"><span id="savedMbVal">—</span><span id="savedPctVal" class="sub-big"></span></div>
       <div class="card-sub">
-        <div>等效上行: <span id="ampVal">1.00x</span></div>
-        <div id="rawWireSub">0 B -> 0 B</div>
+        <div>等效上行 <span id="ampVal">—</span></div>
+        <div id="rawWireSub">等待本机数据</div>
       </div>
     </div>
 
@@ -484,7 +518,7 @@
     </div>
 
     <div class="card">
-      <div class="card-title"><span>中继健康 &amp; Fail-Open</span><span id="ttfbAvgTag" class="mono">TTFB 0ms</span></div>
+      <div class="card-title"><span>本机路由与回退</span><span id="ttfbAvgTag" class="mono">TTFB —</span></div>
       <div id="healthMain" class="card-main">—</div>
       <div class="card-sub">
         <div id="healthSub1">Fail-Open: 0 | 直通小包: 0</div>
@@ -493,17 +527,32 @@
       </div>
     </div>
 
+  </div>
+
+  <div class="section-heading"><h2>中继累计</h2><span>中继服务启动以来所有客户端的上行统计 · 约每 30 秒体检</span></div>
+  <div class="grid relay-grid">
     <div class="card">
-      <div class="card-title"><span>中继缓存占用</span><span id="hzTimeTag" class="mono">未体检</span></div>
+      <div class="card-title"><span id="hzScope">等待中继数据</span><span id="hzTimeTag" class="mono">—</span></div>
+      <dl class="relay-metrics">
+        <div><dt>请求次数</dt><dd id="hzReqCount">—</dd></div>
+        <div><dt>原始上行</dt><dd id="hzRawBytes">—</dd></div>
+        <div><dt>实传上行</dt><dd id="hzWireBytes">—</dd></div>
+        <div><dt>节省流量</dt><dd id="hzSaved">—</dd></div>
+      </dl>
+      <div class="card-sub">中继只提供汇总数据，无法从累计值还原本机请求明细。</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>中继缓存占用</span></div>
       <div class="card-main"><span id="hzCacheMain">-</span><span id="hzMissingTag" class="sub-big">428补块 -</span></div>
       <div id="hzCapacity" class="mini-bars" style="display:none">
         <div class="bar-row"><span id="hzCapLbl" class="lbl"></span><div class="bar-track"><div id="hzCacheBar" class="bar-fill purple" style="width:0%"></div></div><span id="hzPctTxt"></span></div>
       </div>
-      <div id="hzMetaSub" class="card-sub">点击右上角“体检中继缓存”实时探测</div>
+      <div id="hzMetaSub" class="card-sub">等待自动体检</div>
       <div id="hzRelayChips" class="relay-chips"></div>
     </div>
   </div>
 
+  <div class="section-heading"><h2>本机请求明细</h2><span>仅保留最近 200 条 HTTP 请求摘要 · 本机客户端重启后清空</span></div>
   <div class="table-panel">
     <div class="table-toolbar">
       <div class="toolbar-left">
@@ -553,6 +602,8 @@
   var online = false;
   var pending = null;
   var verifyingMode = "";
+  var healthTask = null;
+  var nextHealthAt = 0;
 
   var el = function (id) { return document.getElementById(id); };
 
@@ -643,9 +694,9 @@
   function updateControls() {
     var blocked = !online || paused || document.hidden || Boolean(verifyingMode || (pending && pending.action));
     el("modeSelect").disabled = blocked;
-    el("btnHealth").disabled = blocked;
+    el("btnHealth").disabled = blocked || Boolean(healthTask);
     el("btnRefresh").disabled = Boolean(pending);
-    el("btnHealth").textContent = pending && pending.action === "health" ? "正在体检..." : "体检中继缓存 (/healthz)";
+    el("btnHealth").textContent = healthTask || (pending && pending.action === "health") ? "正在体检…" : "立即体检中继";
     el("livePill").className = "live-pill" + (!online ? " offline" : paused ? " paused" : "");
     el("liveText").textContent = !online ? (!latestStats && pending ? "连接中" : "离线") : paused ? "已暂停" : "实时 2s";
   }
@@ -677,13 +728,13 @@
     var wire = Number(d.total_wire_bytes) || 0;
     var savedBytes = Number(d.saved_bytes) || 0;
     var savedPct = Number(d.saved_percent) || 0;
-    var amp = wire > 0 ? (raw / wire) : (raw > 0 ? 1 : 1);
+    var hasUpload = raw > 0;
 
-    el("reqCountTag").textContent = (d.accelerated_requests || 0) + " / " + (d.total_requests || 0) + " reqs";
-    el("savedMbVal").textContent = fmtBytes(savedBytes);
-    el("savedPctVal").textContent = savedPct.toFixed(1) + "%";
-    el("ampVal").textContent = amp.toFixed(2) + "x";
-    el("rawWireSub").textContent = fmtBytes(raw) + " -> " + fmtBytes(wire);
+    el("reqCountTag").textContent = "加速 " + (d.accelerated_requests || 0) + " / " + (d.total_requests || 0) + " 次";
+    el("savedMbVal").textContent = hasUpload ? fmtBytes(savedBytes) : "—";
+    el("savedPctVal").textContent = hasUpload ? savedPct.toFixed(1) + "%" : "暂无上行样本";
+    el("ampVal").textContent = hasUpload && wire > 0 ? (raw / wire).toFixed(2) + "x" : "—";
+    el("rawWireSub").textContent = "原始 " + fmtBytes(raw) + " → 实传 " + fmtBytes(wire);
 
     var warmReqs = Number(d.warm_requests) || 0;
     var hasWarmSamples = warmReqs > 0 && Number.isFinite(d.warm_saved_percent);
@@ -692,24 +743,24 @@
     var warmWire = Number(d.warm_wire_bytes) || 0;
     el("warmCountTag").textContent = warmReqs + " 次命中";
     el("warmPctVal").textContent = hasWarmSamples ? warmPct.toFixed(1) + "%" : "—";
-    el("overallVsVal").textContent = "总 " + savedPct.toFixed(1) + "%";
+    el("overallVsVal").textContent = hasUpload ? "总 " + savedPct.toFixed(1) + "%" : "总 —";
     el("warmBar").style.width = Math.max(0, Math.min(100, warmPct)).toFixed(1) + "%";
     el("warmBarTxt").textContent = hasWarmSamples ? warmPct.toFixed(0) + "%" : "—";
     el("totalBar").style.width = Math.max(0, Math.min(100, savedPct)).toFixed(1) + "%";
-    el("totalBarTxt").textContent = savedPct.toFixed(0) + "%";
+    el("totalBarTxt").textContent = hasUpload ? savedPct.toFixed(0) + "%" : "—";
     el("warmBytesSub").textContent = warmReqs > 0 ? fmtBytes(warmRaw) + " -> " + fmtBytes(warmWire) : "暂无热缓存命中";
 
-    el("chunkHitVal").textContent = (Number(d.chunk_hit_percent) || 0).toFixed(1) + "%";
+    el("chunkHitVal").textContent = d.accelerated_requests > 0 ? (Number(d.chunk_hit_percent) || 0).toFixed(1) + "%" : "—";
     el("slimTag").textContent = "大图瘦身 " + (d.slimmed_images || 0);
     el("dedupSub").textContent = "Recipe Δ: " + (d.recipe_delta_hits || 0) + " | Header去重: " + (d.header_dedup_hits || 0);
-    el("infSub").textContent = "推理请求: " + (d.inference_requests || 0) + " (" + (Number(d.inference_saved_percent) || 0).toFixed(1) + "%)";
+    el("infSub").textContent = "推理请求 " + (d.inference_requests || 0) + (d.inference_raw_bytes > 0 ? "（节省 " + (Number(d.inference_saved_percent) || 0).toFixed(1) + "%）" : "");
 
     var dRaw = Number(d.downlink_raw_bytes) || 0;
     var dWire = Number(d.downlink_wire_bytes) || 0;
     var dPct = Number(d.downlink_saved_percent) || 0;
-    el("downPctVal").textContent = dPct.toFixed(1) + "%";
+    el("downPctVal").textContent = dRaw > 0 ? dPct.toFixed(1) + "%" : "—";
     el("downBytesSub").textContent = "原始 " + fmtBytes(dRaw) + " -> 实收 " + fmtBytes(dWire);
-    el("downSavedSub").textContent = "节省 " + fmtBytes(Math.max(0, dRaw - dWire));
+    el("downSavedSub").textContent = dRaw > 0 ? "节省 " + fmtBytes(Math.max(0, dRaw - dWire)) : "暂无下行样本";
 
     var healthy = Boolean(d.relay_healthy);
     var cbRem = Number(d.circuit_open_rem_sec) || 0;
@@ -724,7 +775,7 @@
       healthMain.textContent = "熔断 " + cbRem + "s";
       healthMain.className = "card-main amber";
     }
-    el("ttfbAvgTag").textContent = "均TTFB " + (Number(d.avg_ttfb_ms) || 0).toFixed(0) + "ms";
+    el("ttfbAvgTag").textContent = "均TTFB " + (d.total_requests > 0 ? (Number(d.avg_ttfb_ms) || 0).toFixed(0) + "ms" : "—");
     el("healthSub1").textContent = "Fail-Open: " + failCnt + " | 直通小包: " + (d.direct_small_requests || 0);
     el("anomalySub").textContent = "流错误: " + (d.stream_errors ?? "—") + " | 结果不确定: " + (d.uncertain_requests ?? "—");
     el("anomalySub").style.color = d.stream_errors > 0 || d.uncertain_requests > 0 ? "#fbbf24" : "";
@@ -740,6 +791,16 @@
     return span;
   }
 
+  function emptyHistoryMessage(stats) {
+    if (stats.total_requests > 0) return "本机已收到请求，暂无已完成的摘要。流式请求会在响应结束后显示。";
+    var mode = stats.effective_mode || (stats.mode && stats.mode.effective_mode);
+    var route = mode === "bypass" ? "当前为旁路（bypass），新连接不生成 HTTP 明细。" : "";
+    if (stats.passthrough_conns > 0) {
+      return route + "本机已透传 " + stats.passthrough_conns + " 个连接，未解密的连接只统计连接数。";
+    }
+    return route + "本次启动后尚未观察到请求或透传连接，请确认应用已接入此客户端并发起新请求。";
+  }
+
   function renderTable(d) {
     var allRows = Array.isArray(d.recent) ? d.recent : [];
     var filtered = [];
@@ -752,7 +813,7 @@
     var totalStored = d.history_total !== undefined ? d.history_total : allRows.length;
     el("tableCount").textContent = filtered.length + " / " + totalStored + " 条";
 
-    var sig = filtered.length ? JSON.stringify(filtered) : (allRows.length ? "no-match" : "empty");
+    var sig = filtered.length ? JSON.stringify(filtered) : (allRows.length ? "当前筛选条件下无匹配记录" : emptyHistoryMessage(d));
     if (sig === lastTableSig) {
       return;
     }
@@ -764,7 +825,7 @@
       trEmpty.className = "empty-row";
       var tdEmpty = document.createElement("td");
       tdEmpty.colSpan = 9;
-      tdEmpty.textContent = allRows.length === 0 ? "暂无请求记录" : "当前筛选条件下无匹配记录";
+      tdEmpty.textContent = sig;
       trEmpty.appendChild(tdEmpty);
       tbody.replaceChildren(trEmpty);
       return;
@@ -875,16 +936,28 @@
     tbody.replaceChildren(frag);
   }
 
-  function clearRelayHealth() {
+  function clearRelayHealth(message) {
     el("hzRelayChips").replaceChildren();
-    el("hzTimeTag").textContent = "未体检";
-    el("hzCacheMain").textContent = "-";
+    el("hzScope").textContent = message || "等待中继数据";
+    el("hzTimeTag").textContent = "—";
+    el("hzReqCount").textContent = "—";
+    el("hzRawBytes").textContent = "—";
+    el("hzWireBytes").textContent = "—";
+    el("hzSaved").textContent = "—";
+    el("hzCacheMain").textContent = "—";
     el("hzMissingTag").textContent = "";
-    el("hzMetaSub").textContent = "点击右上角“体检中继缓存”实时探测";
+    el("hzMetaSub").textContent = message || "等待自动体检";
     el("hzCapacity").style.display = "none";
     el("hzCapLbl").textContent = "";
     el("hzPctTxt").textContent = "";
     el("hzCacheBar").style.width = "0%";
+  }
+
+  function resetRelayHealth(message) {
+    if (healthTask) healthTask.controller.abort();
+    healthTask = null;
+    nextHealthAt = 0;
+    clearRelayHealth(message);
   }
 
   function renderRelayHealth(res) {
@@ -894,6 +967,7 @@
     el("hzTimeTag").textContent = res.checked_at ? res.checked_at.slice(11, 19) : "已体检";
 
     if (relays.length === 0) {
+      el("hzScope").textContent = "未配置中继节点";
       el("hzCacheMain").textContent = "无中继";
       el("hzMissingTag").textContent = "-";
       el("hzMetaSub").textContent = "未配置中继节点";
@@ -917,7 +991,18 @@
     }
     if (!primary) primary = relays[0];
 
+    el("hzScope").textContent = primary.name + (primary.name === res.active_relay ? " · 本机当前选用" : " · 本机当前未使用此中继");
     if (primary.ok) {
+      el("hzReqCount").textContent = Number.isFinite(primary.reqs) ? String(primary.reqs) : "—";
+      var raw = primary.raw_bytes;
+      var wire = primary.wire_bytes;
+      if (Number.isFinite(raw) && Number.isFinite(wire)) {
+        el("hzRawBytes").textContent = fmtBytes(raw);
+        el("hzWireBytes").textContent = fmtBytes(wire);
+        var diff = raw - wire;
+        var rate = raw > 0 ? " (" + (Math.abs(diff) * 100 / raw).toFixed(1) + "%)" : "";
+        el("hzSaved").textContent = diff < 0 ? "多传 " + fmtBytes(-diff) + rate : raw > 0 ? fmtBytes(diff) + rate : "暂无上行样本";
+      }
       var capBytes = primary.cache_capacity_bytes;
       if (Number.isFinite(capBytes) && capBytes > 0) {
         var pct = primary.cache_bytes / capBytes * 100;
@@ -958,8 +1043,32 @@
     }
   }
 
+  async function refreshRelayHealth(manual) {
+    if (healthTask || !online || document.hidden || paused || (!manual && Date.now() < nextHealthAt)) return;
+    var task = {};
+    healthTask = task;
+    nextHealthAt = Date.now() + 30000;
+    updateControls();
+    try {
+      var data = await readJSON(task, "/relay-health", 10000);
+      if (healthTask !== task) return;
+      if (!data || !Array.isArray(data.relays)) throw new Error("无效的中继状态");
+      if (data.active_relay !== undefined && data.active_relay !== latestStats.active_relay) throw new Error("中继已变更，请重新体检");
+      renderRelayHealth(data);
+    } catch (err) {
+      if (healthTask !== task) return;
+      clearRelayHealth("体检失败，" + (task.controller.signal.aborted ? "请求超时" : err.message));
+    } finally {
+      if (healthTask === task) {
+        healthTask = null;
+        updateControls();
+      }
+    }
+  }
+
   async function refresh(action, mode) {
     if (document.hidden || (action && (!online || paused || verifyingMode))) return;
+    if (action === "health" && healthTask) return;
     if (pending) {
       if (action && !pending.action) {
         pending.action = action;
@@ -981,7 +1090,7 @@
       if (!online) setActionMsg("");
       online = true;
       renderStats(stats);
-      if (changed || relayChanged) clearRelayHealth();
+      if (changed || relayChanged) resetRelayHealth();
       if (changed || (relayChanged && !verifyingMode)) {
         verifyingMode = "";
         el("modeSelect").value = (stats.mode && stats.mode.override) || "auto";
@@ -994,30 +1103,22 @@
         setActionMsg(label + actual + "，实际路由: " + (stats.effective_mode || stats.mode.effective_mode));
         verifyingMode = "";
       }
-      if (task.action === "health") {
-        task.stage = "health";
-        clearRelayHealth();
-        setActionMsg("");
-        var data = await readJSON(task, "/relay-health", 10000);
-        if (pending !== task) return;
-        if (data.active_relay !== undefined && data.active_relay !== stats.active_relay) throw new Error("中继已变更，请重新体检");
-        renderRelayHealth(data);
-        setActionMsg("中继体检完成");
-      } else if (task.action === "mode") {
+      if (task.action === "mode") {
+        resetRelayHealth("正在切换模式");
         task.stage = "mode";
         verifyingMode = task.mode;
         setActionMsg("切换模式中...");
         await readJSON(task, "/mode?set=" + encodeURIComponent(task.mode), 10000, "POST");
+      } else {
+        refreshRelayHealth(task.action === "health");
       }
     } catch (err) {
       if (pending !== task) return;
-      clearRelayHealth();
       var reason = task.controller.signal.aborted ? "请求超时" : err.message;
       if (task.stage === "stats") {
         online = false;
+        resetRelayHealth("本机客户端离线");
         setActionMsg("读取 /stats 失败: " + reason);
-      } else if (task.stage === "health") {
-        setActionMsg("体检失败: " + reason);
       } else {
         setActionMsg("切换结果未确认，正在核对: " + reason);
       }
@@ -1036,6 +1137,7 @@
   function syncPolling() {
     clearTimeout(timerId);
     if (document.hidden || paused) {
+      resetRelayHealth("已暂停体检");
       if (pending && pending.stage !== "mode") {
         pending.controller.abort();
         pending = null;

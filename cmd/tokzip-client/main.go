@@ -66,6 +66,7 @@ type Config struct {
 	OverridePath      string         `json:"override_path"`
 	V2RayConfigPath   string         `json:"v2ray_config_path,omitempty"`
 	BroadbandMinBytes int            `json:"broadband_min_bytes,omitempty"`
+	AutoBroadband     bool           `json:"-"`
 	Relays            []RelayProfile `json:"relays,omitempty"`
 }
 
@@ -104,6 +105,7 @@ type ReqSummary struct {
 
 type ClientApp struct {
 	cfg             Config
+	hubPaused       atomic.Bool
 	ca              *certs.CA
 	allowedDomains  *certs.DomainAllowlist
 	detector        *netdetect.Detector
@@ -162,11 +164,12 @@ func defaultLogPath() string {
 }
 
 type instancePaths struct {
-	dataDir      string
-	configPath   string
-	logPath      string
-	certDir      string
-	overridePath string
+	dataDir       string
+	configPath    string
+	logPath       string
+	certDir       string
+	overridePath  string
+	autoBroadband bool
 }
 
 func bindInstancePaths(flags *flag.FlagSet) *instancePaths {
@@ -176,6 +179,7 @@ func bindInstancePaths(flags *flag.FlagSet) *instancePaths {
 	flags.StringVar(&paths.logPath, "log", defaultLogPath(), "Log file path (- for stderr)")
 	flags.StringVar(&paths.certDir, "cert-dir", "", "CA certificate directory")
 	flags.StringVar(&paths.overridePath, "override-path", "", "Path to the mode override file")
+	flags.BoolVar(&paths.autoBroadband, "auto-broadband", false, "In auto mode, allow broadband dedup through an eligible default relay when no proxy host matches")
 	return paths
 }
 
@@ -217,6 +221,7 @@ func (paths *instancePaths) loadConfig(flags *flag.FlagSet, caCommand bool) (Con
 	if paths.overridePath != "" {
 		cfg.OverridePath = paths.overridePath
 	}
+	cfg.AutoBroadband = paths.autoBroadband
 	cfg.CertDir, err = resolveCertDir(paths.certDir, cfg.CertDir)
 	if err != nil {
 		return Config{}, fmt.Errorf("resolve cert dir: %w", err)
@@ -328,12 +333,32 @@ func isInferenceRequest(path string, rawBodyLen int) bool {
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print version and exit")
+	hubPath := flag.String("hub", "", "Run the profiles in a local hub manifest")
+	openHub := flag.Bool("open", false, "Resume the hub and open its dashboard")
+	pauseHub := flag.Bool("pause", false, "Keep hub listeners online in passthrough mode")
 	paths := bindInstancePaths(flag.CommandLine)
 	genCA := flag.Bool("gen-ca", false, "Generate local Name-Constrained CA (ca.cer, ca.key) and exit")
 	domainsFlag := flag.String("domains", "", "Comma-separated domains for -gen-ca (default: config target_domains or built-in defaults)")
 	nonCritical := flag.Bool("non-critical", false, "Mark X.509 Name Constraints non-critical when generating CA")
 	verifyCA := flag.Bool("verify-ca", false, "Verify OS trust store trusts local CA and exit")
 	flag.Parse()
+	if *hubPath != "" || *openHub || *pauseHub {
+		invalid := *hubPath == "" || *openHub && *pauseHub || flag.NArg() != 0
+		flag.Visit(func(option *flag.Flag) {
+			if option.Name != "hub" && option.Name != "open" && option.Name != "pause" {
+				invalid = true
+			}
+		})
+		if invalid {
+			log.Fatal("usage: tokzip-client -hub <manifest.json> [-open | -pause]")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := runHub(ctx, *hubPath, *openHub, *pauseHub); err != nil {
+			log.Fatalf("tokzip hub: %v", err)
+		}
+		return
+	}
 
 	if *showVersion {
 		fmt.Printf("tokzip-client %s\n", Version)
@@ -541,6 +566,10 @@ func verifyPinnedCert(expectedFP string) func([][]byte, [][]*x509.Certificate) e
 }
 
 func (a *ClientApp) Run(ctx context.Context) error {
+	return a.run(ctx, nil)
+}
+
+func (a *ClientApp) run(ctx context.Context, ready func()) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	stopDet := make(chan struct{})
@@ -575,16 +604,22 @@ func (a *ClientApp) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("admin listen %s: %w", a.cfg.AdminAddr, err)
 	}
+	defer adminLn.Close()
+	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("proxy listen %s: %w", a.cfg.ListenAddr, err)
+	}
+	defer ln.Close()
 	defer adminSrv.Close()
 	go func() {
 		if err := adminSrv.Serve(adminLn); err != nil && err != http.ErrServerClosed {
 			log.Printf("tokzip-client admin server error: %v", err)
+			stop()
 		}
 	}()
 
-	ln, err := net.Listen("tcp", a.cfg.ListenAddr)
-	if err != nil {
-		return fmt.Errorf("proxy listen %s: %w", a.cfg.ListenAddr, err)
+	if ready != nil && ctx.Err() == nil {
+		ready()
 	}
 	effMode, selRelay := a.selectRoute(a.detector.Status())
 	selName := ""
@@ -598,7 +633,6 @@ func (a *ClientApp) Run(ctx context.Context) error {
 	log.Printf("tokzip-client %s listening on %s (admin=%s upstream=%s relays=%d activeRelay=%q proxyHost=%q mode=%s minBytes=%d domains=%d)",
 		Version, a.cfg.ListenAddr, a.cfg.AdminAddr, upstreamDesc, len(a.relays), selName, a.activeProxyHost(), effMode, a.cfg.BroadbandMinBytes, len(a.allowedDomains.List()))
 
-	defer ln.Close()
 	stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stopAccept()
 
@@ -650,6 +684,20 @@ func (a *ClientApp) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	limit := DefaultStatsRecentLimit
+	if limStr := strings.TrimSpace(r.URL.Query().Get("limit")); limStr != "" {
+		if strings.EqualFold(limStr, "all") {
+			limit = MaxHistoryEntries
+		} else if parsed, err := strconv.Atoi(limStr); err == nil && parsed > 0 {
+			limit = min(parsed, MaxHistoryEntries)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(a.statsSnapshot(limit))
+}
+
+func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 	st := a.detector.Status()
 	effMode, selRelay := a.selectRoute(st)
 	proxyHost := a.activeProxyHost()
@@ -709,18 +757,6 @@ func (a *ClientApp) handleStats(w http.ResponseWriter, r *http.Request) {
 		uptimeSec = max0(int64(time.Since(a.startedAt).Seconds()))
 	}
 
-	limit := DefaultStatsRecentLimit
-	if limStr := strings.TrimSpace(r.URL.Query().Get("limit")); limStr != "" {
-		if strings.EqualFold(limStr, "all") {
-			limit = MaxHistoryEntries
-		} else if n, err := strconv.Atoi(limStr); err == nil && n > 0 {
-			if n > MaxHistoryEntries {
-				n = MaxHistoryEntries
-			}
-			limit = n
-		}
-	}
-
 	a.histMu.Lock()
 	histTotal := len(a.history)
 	start := 0
@@ -731,9 +767,7 @@ func (a *ClientApp) handleStats(w http.ResponseWriter, r *http.Request) {
 	copy(histCopy, a.history[start:])
 	a.histMu.Unlock()
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	return map[string]any{
 		"version":                 2,
 		"version_str":             Version,
 		"allowed_domains":         a.allowedDomains.List(),
@@ -744,6 +778,7 @@ func (a *ClientApp) handleStats(w http.ResponseWriter, r *http.Request) {
 		"effective_mode":          effMode,
 		"active_proxy_host":       proxyHost,
 		"active_relay":            activeRelayName,
+		"auto_broadband":          a.cfg.AutoBroadband,
 		"broadband_min_bytes":     a.cfg.BroadbandMinBytes,
 		"relay_healthy":           cbRemaining == 0,
 		"circuit_open_rem_sec":    cbRemaining,
@@ -779,7 +814,7 @@ func (a *ClientApp) handleStats(w http.ResponseWriter, r *http.Request) {
 		"avg_ttfb_ms":             avgTtfbMs,
 		"history_total":           histTotal,
 		"recent":                  histCopy,
-	})
+	}
 }
 
 func max0(v int64) int64 {
@@ -1242,7 +1277,7 @@ func (a *ClientApp) matchRelayByHost(host string) *relayRuntime {
 }
 
 func (a *ClientApp) selectRoute(base netdetect.Status) (netdetect.Mode, *relayRuntime) {
-	if strings.EqualFold(strings.TrimSpace(base.Override), string(netdetect.ModeBypass)) {
+	if a.hubPaused.Load() || strings.EqualFold(strings.TrimSpace(base.Override), string(netdetect.ModeBypass)) {
 		return netdetect.ModeBypass, nil
 	}
 	matched := a.matchRelayByHost(a.activeProxyHost())
@@ -1271,9 +1306,13 @@ func (a *ClientApp) selectRoute(base netdetect.Status) (netdetect.Mode, *relayRu
 		return base.EffectiveMode, r
 	}
 
-	// Auto mode on unrestricted broadband: enable lossless broadband dedup ONLY when co-located relay matches.
 	if matched != nil && matched.profile.BroadbandDedup {
 		return netdetect.ModeBroadbandDedup, matched
+	}
+	if matched == nil && a.cfg.AutoBroadband && base.EffectiveMode == netdetect.ModeBypass && strings.EqualFold(strings.TrimSpace(base.Override), "auto") {
+		if relay := a.defaultRelay; relay != nil && relay.profile.Default && relay.profile.BroadbandDedup {
+			return netdetect.ModeBroadbandDedup, relay
+		}
 	}
 	return netdetect.ModeBypass, nil
 }

@@ -8,6 +8,10 @@ dist/
 *.log
 config.json
 mode.override
+hub.json
+*.json.paused
+*.json.magpie
+*.json.lock
 
 # Certificates and secret keys
 *.key

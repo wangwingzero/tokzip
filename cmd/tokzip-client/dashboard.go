@@ -88,6 +88,12 @@ func (a *ClientApp) handleRelayHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(a.relayHealth(r.Context()))
+}
+
+func (a *ClientApp) relayHealth(ctx context.Context) RelayHealthResponse {
 	_, selRelay := a.selectRoute(a.detector.Status())
 	activeRelayName := ""
 	if selRelay != nil {
@@ -100,18 +106,16 @@ func (a *ClientApp) handleRelayHealth(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(idx int, rt *relayRuntime) {
 			defer wg.Done()
-			items[idx] = a.probeOneRelayHealth(r.Context(), idx, rt)
+			items[idx] = a.probeOneRelayHealth(ctx, idx, rt)
 		}(i, rel)
 	}
 	wg.Wait()
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(RelayHealthResponse{
+	return RelayHealthResponse{
 		CheckedAt:   time.Now().Format(time.RFC3339),
 		ActiveRelay: activeRelayName,
 		Relays:      items,
-	})
+	}
 }
 
 func (a *ClientApp) probeOneRelayHealth(parentCtx context.Context, idx int, rt *relayRuntime) RelayHealthItem {

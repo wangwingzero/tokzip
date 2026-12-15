@@ -1,27 +1,45 @@
-# TokZip v1.1.0
+# TokZip
 
 **简体中文** · [English](README_EN.md)
 
-## AI 负责安装配置，你只管双击使用
+## Windows 用一个入口管理多个 AI 工具
 
-**不用自己挑安装包，也不用改配置。** 看到 `amd64`、`arm64` 这些文件名，直接跳过就好。把下面这段话复制给能操作终端的 AI 助手，让它帮你选对版本、下载并校验。
+双击桌面的 **TokZip 统一入口（Hub）**，一个客户端进程就能运行多个通道，并在同一页显示每个通道的本机流量、远端累计、透传和实际进程连接数。各通道的配置、本机缓存、端口和受限证书相互独立，诊断日志由 Hub 统一记录。**Hub 需要主线源码构建，v1.1.0 发布包只适用单实例教程。**
+
+把这段话发给能操作终端的 AI 助手即可。
 
 ```text
 请按这份手册，为我常用的 AI 工具安装并配置 TokZip：
 https://raw.githubusercontent.com/wangwingzero/tokzip/main/AI_DEPLOY.md
 只问必要信息，说明改动并等我同意后再执行。帮我验证加速效果，告诉我怎么恢复原设置。
-如果是 Windows，请在桌面创建能双击打开的监控台快捷方式。
+如果是 Windows，优先用同一主线提交构建统一入口，给我一个桌面快捷方式。请单独确认是否需要登录自启。
 ```
-
-配好后，**Windows 用户双击桌面上的 TokZip 监控台即可**，不用每次再找 AI。用命令行、macOS 或 Linux 的朋友，按 AI 给你的启动方式使用。
 
 TokZip 减少 AI 编程助手反复上传长对话、代码和文件的流量，适合上传慢或按流量计费的网络。**省的是传输字节，不是模型 Token 或 API 账单。** 需要一台你信任的 Linux 中继，或已有的兼容中继。
 
 ## 配好后怎么用
 
-1. **Windows 双击桌面的 TokZip 监控台**，它会启动或复用对应的本地客户端。窗口可以常开；按 `Q` 只退出监控，不停止后台客户端或 Agent。
-2. **桌面应用**：按 `A` 启动配置好的 GUI，未指定目标时默认打开 Antigravity。**命令行或商店应用**：用 AI 配好的专用入口启动；仅监控模式不显示 `A`。已打开的应用不一定会采用新代理。
-3. **看是否生效**：同一会话连续发两轮有重复内容的长请求，确认回复正常、加速请求数增加，第二轮出现新的块命中。看板能打开只能说明管理接口可用。
+1. **打开看板。** 桌面入口会启动或复用同一份 `hub.json` 对应的进程，打开[本地看板](http://127.0.0.1:10849/)（示例地址）。关闭浏览器后通道继续运行。
+2. **使用原有工具。** 通过 Magpie 上网的 Claude、Codex、DSH 可共用其出口。其他 CLI、扩展和远程工作区要分别确认实际路径。Antigravity 继续用已配代理或外部启动器。Hub 不改系统代理、IDE 文件或解密域名。
+3. **验证省流。** 同一会话连续发两轮有重复内容的长请求，检查正常回复、加速请求增量和第二轮新增的块命中。进程连接数和远端累计都无法单独证明某个 CLI 的请求经过该网关。
+4. **暂停与恢复。** `-hub <hub.json> -pause` 写入 `hub.json.paused` 标记，保留可用的本地代理，让各通道的新连接临时无损透传，并撤回仍由 Hub 管理的 Magpie 代理设置。登录后台启动保留暂停状态。再次双击桌面入口（`-open`）会恢复运行。看板的「暂停刷新」只暂停页面更新。
+
+使用单实例版时，Windows 监控台的 `A` 启动目标 GUI，`Q` 只退出监控，`-MonitorOnly` 隐藏 `A`。命令行、商店应用、macOS 和 Linux 按[独立启动说明](AI_DEPLOY.md#entrypoints)使用。
+
+## 配置 Windows 统一入口
+
+先按[部署手册](AI_DEPLOY.md#windows-hub)准备每个通道的 `config.json`、证书和独立端口。将[示例清单](configs/hub.example.json)另存为新建 Hub 目录下的 `hub.json`，改好路径并移除未用通道。`data_dir` 相对于清单解析。所有监听地址均使用 `127.0.0.1`，包括看板在内的端口互不重复。各通道目录不需要自己的客户端程序。
+
+在同一主线提交的仓库根目录，用 Windows PowerShell 和 Go 1.24+ 构建无控制台窗口的客户端。需要查看命令行输出时另建普通版本，去掉 `-ldflags="-H=windowsgui"`。
+
+```powershell
+$HubDir = Join-Path $env:LOCALAPPDATA 'tokzip-hub'
+go build -trimpath -ldflags="-H=windowsgui" -o "$HubDir\tokzip-client.exe" ./cmd/tokzip-client
+if ($LASTEXITCODE -ne 0) { throw 'Hub build failed' }
+.\scripts\new-shortcut.ps1 -Name 'AI' -DataDir $HubDir -HubConfig "$HubDir\hub.json"
+```
+
+桌面入口直接运行 `tokzip-client.exe -hub <hub.json> -open`。登录自启可另建一个带 `-Background` 的快捷方式，指定当前用户启动目录下的新 `-OutputPath`，不带 `-open`。可选的 `magpie_cli` 最多配置在一个通道，填写支持 `settings get proxy` 和 `settings set proxy` 的 Magpie 本地绝对路径。Hub 只在原值为空时设置该通道的 SOCKS5 地址，保留已有第三方代理。`start_tray` 可选。
 
 ## 哪些 Agent 能用
 
@@ -43,9 +61,9 @@ Antigravity、Claude Code、Codex、DSH 等都要按**实际启动方式和推�
 
 - **Windows 快捷方式**：在仓库根目录运行 `.\scripts\new-shortcut.ps1 -Name 'Claude Code' -DataDir 'C:\Apps\tokzip-claude' -MonitorOnly`，默认生成桌面 `.lnk`。`-MonitorOnly` 不追踪桌面应用，适合 CLI 或商店应用。普通 GUI 可改用 `-TargetExe 'C:\Apps\agent.exe'`；如只需网页看板可选 `-OpenDashboard`，不要与 `-TargetExe` 并用。`.\scripts\monitor.ps1 -Once` 仅读取一次状态。不要与 AGY 监控台或实例混用。
 - **独立实例**：客户端 `-data-dir` 与启动器 `--client-dir` 指向同一目录，启动器自动读取 `listen_addr`。不同实例使用不同端口。`--exec` 默认非阻塞；交互式 CLI 用 `tokzip-launch --wait --exec <程序> -- <参数>`。`--no-start` 不拉起客户端，`--dry-run` 只演练。
-- **首次宽带验收**：两份示例的 `match_hosts` 为空，普通宽带下 `auto` 无同地匹配会旁路。先选 `broadband-dedup`，核对 `/stats` 的 `effective_mode`、`active_relay`，再新建连接。默认每轮请求体至少 64 KiB；对照两轮前后的 `accelerated_requests`、`warm_requests` 和错误计数，不用历史累计值代替本次验证。
+- **普通宽带**默认在 `auto` 未匹配 `match_hosts` 时旁路。主线可在通道启用 `auto_broadband`，独立版可传 `-auto-broadband`。只有处于 `auto` 且未匹配时，才会回退到显式配置 `default: true` 和 `broadband_dedup: true` 的中继。手动模式优先。首次也可选 `broadband-dedup`，核对 `/stats` 的 `effective_mode` 和 `active_relay` 后新建连接。每轮默认至少 64 KiB。
 - **共享 128 MB / 15% CPU**：可选 `--micro`，块缓存和解压内帧各限 8 MiB，单路重构，关闭额外下行 Gzip。32 MiB 是 Go 内存软目标，不是 RSS 上限，也不保证满足 CPU 配额；须实机验证。
-- **版本与升级**：本文对应 v1.1.0 源码，安装前核对[实际发行产物](https://github.com/wangwingzero/tokzip/releases)与校验值。新装用匹配版本；升级先只更新中继、保留原资源档，确认所有客户端更新后再启用 `--micro` 或新版 `--low-mem`，否则旧客户端会把中继限额 `413` 交给调用者。
+- **版本与升级**请核对[实际发行产物](https://github.com/wangwingzero/tokzip/releases)与校验值。使用 [v1.1.0 单实例版](https://github.com/wangwingzero/tokzip/blob/v1.1.0/AI_DEPLOY.md)时配套同标签脚本。升级先只更新中继、保留原资源档，确认所有客户端更新后再启用 `--micro` 或新版 `--low-mem`，否则旧客户端会把中继限额 `413` 交给调用者。
 
 </details>
 

@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>TokZip 统一加速监控台</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #142f3b; --sub: #536c77; --accent: #006f6b; --mint: #e4f6f1;
+  --paper: #fff; --bg: #f3f7f8; --rule: #d9e4e7; --soft: #f7fafb;
+  --warn: #8b5006; --cream: #fff3dc; --bad: #a1352f; --rose: #fff0ed;
+  --mono: 'Cascadia Mono', Consolas, monospace;
+}
+* { box-sizing: border-box; min-width: 0 }
+body {
+  margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.55 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+h1, h2, h3, p, dl, dd { margin: 0 }
+h1 { border-left: 1px solid var(--rule); padding-left: 16px; font-size: 17px; font-weight: 600 }
+h2 { font-size: 18px; letter-spacing: .02em }
+h3 { font-size: 17px }
+header { background: var(--paper); border-bottom: 1px solid var(--rule) }
+.wrap { width: min(1140px, 94%); margin: auto }
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
+.spread { justify-content: space-between }
+header .wrap { min-height: 70px; padding: 10px 0; gap: 12px }
+.brand { gap: 16px }
+.wordmark { font-size: 23px; font-weight: 750; letter-spacing: -.04em }
+button, summary, a { min-height: 44px; cursor: pointer; color: var(--accent); font: inherit; font-weight: 600; text-decoration: none }
+button { background: var(--paper); border: 1px solid var(--rule); padding: 0 13px; border-radius: 9px }
+button svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+button:disabled { color: var(--sub); cursor: wait }
+button:hover:not(:disabled) { background: var(--mint); border-color: var(--accent) }
+summary:hover, a:hover { text-decoration: underline; text-underline-offset: 4px }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px }
+@media (prefers-reduced-motion: no-preference) { button { transition: background-color .16s, border-color .16s } }
+.muted, small, dt { color: var(--sub); font-size: 13px; font-weight: 400 }
+.mono { font-family: var(--mono); font-size: 13px }
+.ok { color: var(--accent) }
+.warn { color: var(--warn) }
+.bad { color: var(--bad) }
+.signal { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600 }
+.signal::before { content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
+#live { margin-right: 8px }
+main { padding-bottom: 44px }
+.heading { margin: 23px 0 10px; column-gap: 16px; row-gap: 2px; align-items: baseline }
+.surface, article { background: var(--paper); border: 1px solid var(--rule); border-radius: 14px; box-shadow: 0 2px 4px #103d4c04 }
+.totals { display: grid; grid-template-columns: repeat(4, 1fr); padding: 20px 0 }
+.totals > div { padding: 0 clamp(14px, 2vw, 26px) }
+.totals > div + div { border-left: 1px solid var(--rule) }
+.totals dt { font-size: 14px; font-weight: 500 }
+.totals dd { font-size: clamp(25px, 2.6vw, 35px); font-weight: 650; letter-spacing: -.035em; line-height: 1.5 }
+.totals small { display: block; line-height: 1.5 }
+#notice, #hubPause { border-radius: 10px; margin-top: 18px; background: var(--cream); color: var(--warn); padding: 12px 18px }
+#channels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 14px }
+article { display: flex; flex-direction: column; padding: 16px 20px 0 }
+#channels:has(details[open]) { align-items: start }
+.badge { padding: 4px 11px; border-radius: 16px; background: var(--bg); color: var(--sub) }
+.badge.ok { color: var(--accent); background: var(--mint) }
+.badge.warn { color: var(--warn); background: var(--cream) }
+.badge.bad { color: var(--bad); background: var(--rose) }
+.route { margin-top: 4px }
+.agents { margin: 12px 0 4px }
+.agents small { margin-right: 9px }
+.gateway { color: var(--sub); font-size: 13px }
+.gateway:empty { display: none }
+.numbers { margin: auto 0 14px; padding-top: 14px; display: flex; gap: 12px; justify-content: space-between; flex-wrap: wrap }
+.numbers dd { font-weight: 600; font-size: 18px }
+.hint { margin: 8px 0 0; font-size: 13px }
+.foot { position: relative; border-top: 1px solid var(--rule); font-size: 13px }
+.foot a { display: flex; align-items: center; position: absolute; right: 0; top: 0 }
+.foot a::after { content: '↗'; margin-left: 5px; font-size: 16px }
+summary { width: fit-content; line-height: 44px }
+details p { margin-bottom: 10px }
+.records { border-spacing: 0; width: 100%; text-align: left; table-layout: fixed }
+th, td { padding: 11px 16px; vertical-align: middle }
+th { color: var(--sub); background: var(--soft); font-size: 13px; font-weight: 500 }
+th:first-child { border-radius: 14px 0 0 }
+th:last-child { border-radius: 0 14px 0 0 }
+td { border-top: 1px solid var(--rule) }
+td small { display: block; font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif }
+tbody tr:hover { background: var(--soft) }
+.empty { padding: 19px; color: var(--sub) }
+@media (max-width: 1020px) {
+  th, td { padding: 10px }
+  .totals > div { padding: 0 14px }
+}
+@media (max-width: 820px) {
+  .wrap { width: calc(100% - 32px) }
+  .heading { margin-top: 20px }
+  .totals { grid-template-columns: repeat(2, 1fr); padding: 0 }
+  .totals > div { padding: 14px 16px }
+  .totals > div:nth-child(odd) { border-left: none }
+  .totals > div:nth-child(n + 3) { border-top: 1px solid var(--rule) }
+  .records, tbody, tr, td { display: block }
+  colgroup { display: none }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  tr { padding: 11px 16px }
+  tr + tr { border-top: 1px solid var(--rule) }
+  td { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); border: none; padding: 3px 0 }
+  td[data-label]::before { content: attr(data-label); color: var(--sub); font: 13px/1.55 'Microsoft YaHei UI', sans-serif }
+  td.empty { display: block; padding: 4px 0 }
+}
+@media (max-width: 650px) {
+  .wrap { width: calc(100% - 24px) }
+  header .wrap { padding: 13px 0 10px }
+  .controls { width: 100%; gap: 6px }
+  #live { margin-right: auto }
+  .controls button { padding: 0 10px }
+  .totals > div { padding: 11px 12px }
+  .totals dd { font-size: 24px }
+  article { padding: 14px 14px 0 }
+  .numbers { display: grid; grid-template-columns: 1fr 1fr }
+  h1 { font-size: 16px; padding-left: 12px }
+  .brand { gap: 12px }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap row spread">
+    <div class="brand row">
+      <div class="wordmark row">
+        <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="#103943"/>
+          <path d="M7 9h23l-4 5H7zM29 27H6l4-5h19z" fill="#70e2c3"/>
+          <path d="M21 9h9L15 27H6z" fill="white"/>
+        </svg>TokZip
+      </div>
+      <h1>统一加速监控台</h1>
+    </div>
+    <div class="controls row">
+      <span class="signal muted" id="live" role="status">读取中</span>
+      <button id="pause" type="button">暂停刷新</button>
+      <button id="refresh" class="row" type="button">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M17 8a7.2 7.2 0 1 0-.8 6M17 3v5h-5"/></svg>刷新
+      </button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <noscript>请启用 JavaScript 以读取本机状态。</noscript>
+  <p id="notice" role="alert" hidden></p>
+  <p id="hubPause" role="status" hidden></p>
+  <section>
+    <div class="heading row spread"><h2>本机累计</h2><span id="scope" class="muted">各通道自本次启动以来</span></div>
+    <dl class="surface totals">
+      <div><dt>本机请求</dt><dd id="requests">—</dd><small id="requestNote">HTTP 请求</small></div>
+      <div><dt>成功加速</dt><dd id="accelerated">—</dd><small id="accelNote">经中继成功完成</small></div>
+      <div><dt id="uploadLabel">上行节省</dt><dd id="upload">—</dd><small id="uploadNote">原始 → 实传</small></div>
+      <div><dt id="downloadLabel">下行节省</dt><dd id="download">—</dd><small id="downloadNote">原始 → 实收</small></div>
+    </dl>
+  </section>
+  <section>
+    <div class="heading row spread"><h2>本机通道</h2><span class="muted">连接数与配置的 Agent 仅供排查</span></div>
+    <div id="channels"></div>
+  </section>
+  <section>
+    <div class="heading row spread"><h2 id="remoteHeading">远端中继累计</h2><span class="muted">包含所有客户端 · 同一中继可能出现在多个通道</span></div>
+    <table class="surface records" aria-labelledby="remoteHeading">
+      <colgroup><col style="width:20%"><col style="width:15%"><col style="width:12%"><col style="width:22%"><col style="width:17%"><col style="width:14%"></colgroup>
+      <thead><tr><th>通道 / 中继</th><th>健康检查</th><th>请求数</th><th>上行原始 → 实传</th><th>上行净节省</th><th>检查时间</th></tr></thead>
+      <tbody id="relays"></tbody>
+    </table>
+  </section>
+  <section>
+    <div class="heading row spread"><h2 id="localHeading">本机近期请求</h2><span class="muted">各通道最多 12 条，流式请求结束后显示</span></div>
+    <table class="surface records" aria-labelledby="localHeading">
+      <colgroup><col style="width:11%"><col style="width:14%"><col style="width:21%"><col style="width:14%"><col style="width:19%"><col style="width:10%"><col style="width:11%"></colgroup>
+      <thead><tr><th>时间</th><th>通道</th><th>请求路径</th><th>处理方式</th><th>上行原始 → 实传</th><th>耗时</th><th>结果</th></tr></thead>
+      <tbody id="history"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+(() => {
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—';
+  const modes = {bypass: '旁路', 'broadband-dedup': '宽带去重', metered: '计费网络', satellite: '卫星网络'};
+  const viaNames = {'direct-small': '小包直连', 'direct-bypass': '旁路直连', 'direct-oversize': '超限直连',
+    'direct-encoding': '编码直连', 'direct-prep-err': '预处理失败直连', 'fail-open': '回退直连'};
+  const clock = date => date.toLocaleTimeString('zh-CN', {hour12: false});
+  function node(tag, text, style = '') {
+    const item = document.createElement(tag);
+    item.className = style;
+    if (text != null) item.textContent = text;
+    return item;
+  }
+  function bytes(value) {
+    if (!Number.isFinite(value)) return '—';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let index = 0;
+    while (value >= 1024 && index < units.length - 1) {
+      value /= 1024;
+      index++;
+    }
+    return value.toFixed(index > 0 ? 1 : 0) + ' ' + units[index];
+  }
+  function savings(raw, wire) {
+    const diff = raw - wire;
+    const valid = Number.isFinite(diff) && (raw > 0 || wire > 0);
+    const amount = valid ? bytes(Math.abs(diff)) : '—';
+    const percent = valid && raw > 0 ? (Math.abs(diff) / raw * 100).toFixed(1) + '%' : '';
+    const label = diff < 0 ? '多传' : '节省';
+    return {amount, percent, label, text: diff < 0 ? label + ' ' + amount : amount,
+      style: diff < 0 ? 'warn' : diff > 0 ? 'ok' : '', pair: bytes(raw) + ' → ' + bytes(wire)};
+  }
+  function totals(profiles) {
+    const samples = profiles.filter(profile => profile.stats).map(profile => profile.stats);
+    const sum = key => samples.length ? samples.reduce((value, sample) => value + sample[key], 0) : NaN;
+    const total = sum('total_requests');
+    const done = sum('accelerated_requests');
+    byId('scope').textContent = `已读取 ${samples.length} / ${profiles.length} 个通道 · 各自启动以来`;
+    byId('requests').textContent = count(total);
+    const passed = sum('passthrough_conns');
+    byId('requestNote').textContent = Number.isFinite(passed) ? `另有 ${count(passed)} 个透传连接` : '暂无透传统计';
+    byId('accelerated').textContent = count(done);
+    byId('accelerated').className = done > 0 ? 'ok' : '';
+    byId('accelNote').textContent = total > 0 && Number.isFinite(done) ? `经中继完成，占 ${(done / total * 100).toFixed(1)}%` : '经中继成功完成';
+    function transfer(id, direction, raw, wire) {
+      const result = savings(raw, wire);
+      byId(id + 'Label').textContent = direction + result.label;
+      byId(id).textContent = result.amount;
+      byId(id).className = result.style;
+      byId(id + 'Note').textContent = result.amount === '—' ? `暂无${direction}样本` : [result.percent, result.pair].filter(Boolean).join(' · ');
+    }
+    transfer('upload', '上行', sum('total_raw_bytes'), sum('total_wire_bytes'));
+    transfer('download', '下行', sum('downlink_raw_bytes'), sum('downlink_wire_bytes'));
+  }
+  function state(profile, bypassed) {
+    const stats = profile.stats;
+    if (!stats) return profile.error ? ['统计不可用', 'bad'] : ['等待统计', ''];
+    if (bypassed) return ['加速已暂停', 'warn'];
+    if (profile.error) return ['通道异常', 'bad'];
+    if (stats.effective_mode === 'bypass') return ['当前旁路', 'warn'];
+    if (stats.active_relay && stats.relay_healthy === false) return ['中继熔断', 'bad'];
+    if (stats.accelerated_requests > 0) return ['有加速记录', 'ok'];
+    if (stats.total_requests > 0) return ['暂无成功加速', 'warn'];
+    if (stats.passthrough_conns > 0) return ['仅透传', 'warn'];
+    return ['等待请求', ''];
+  }
+  function diagnosis(profile) {
+    const stats = profile.stats;
+    if (!stats) return profile.error || '正在等待客户端上报统计。';
+    if (stats.total_requests > 0 && !stats.recent?.length) return '已收到请求，暂无完成摘要。流式响应结束后再查看。';
+    if (stats.effective_mode === 'bypass') {
+      return '当前为旁路，新连接不生成 HTTP 明细。' + (stats.passthrough_conns > 0 ? `已透传 ${count(stats.passthrough_conns)} 个连接。` : '');
+    }
+    if (stats.active_relay && stats.relay_healthy === false) return `中继暂时熔断，预计 ${count(stats.circuit_open_rem_sec)} 秒后重试。`;
+    if (stats.total_requests > 0) return '仅成功完成的中继请求计入加速次数。节省量按原始与实传字节之差计算。';
+    if (stats.passthrough_conns > 0) return `仅透传 ${count(stats.passthrough_conns)} 个连接，未解密的连接没有 HTTP 明细。`;
+    if (profile.connections > 0) return '已连接到 TokZip，尚未观察到 HTTP 请求。请尝试发起新请求。';
+    if (profile.upstream_connections > 0) return '观察到原上游连接，尚未看到 TokZip 流量。请检查应用是否已接入此通道。';
+    return '未观察到请求或透传连接，请确认应用已接入此通道并发起新请求。';
+  }
+  function makeChannel(profile) {
+    const card = node('article');
+    const top = node('div', null, 'row spread');
+    const badge = node('span');
+    top.append(node('h3', profile.name), badge);
+    const route = node('p', null, 'route muted');
+    const agents = node('p', null, 'agents');
+    const gateway = node('p', null, 'gateway');
+    const hint = node('p', null, 'hint warn');
+    const warning = node('p', null, 'hint bad');
+    const numbers = node('dl', null, 'numbers');
+    const foot = node('div', null, 'foot');
+    const details = node('details');
+    const diagnostic = node('div');
+    details.append(node('summary', '排查详情'), diagnostic);
+    foot.append(details);
+    if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/?$/i.test(profile.admin_url)) {
+      const link = node('a', '管理页');
+      link.href = profile.admin_url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.setAttribute('aria-label', `打开${profile.name}管理页`);
+      foot.append(link);
+    }
+    card.append(top, route, agents, gateway, warning, hint, numbers, foot);
+    return {card, badge, route, agents, gateway, warning, hint, numbers, diagnostic};
+  }
+  function metric(label, value, style) {
+    const item = node('div');
+    item.append(node('dt', label), node('dd', value, style));
+    return item;
+  }
+  function updateChannel(view, profile, bypassed) {
+    const stats = profile.stats;
+    const [label, style] = state(profile, bypassed);
+    view.badge.className = 'signal badge ' + style;
+    view.badge.textContent = label;
+    const mode = stats?.effective_mode;
+    view.route.textContent = [profile.proxy_port ? `SOCKS5 :${profile.proxy_port}` : '', modes[mode] || mode, stats?.active_relay].filter(Boolean).join(' · ');
+    view.agents.replaceChildren(node('small', '配置的 Agent'), profile.agents?.join('、') || '未指定');
+    const connections = [];
+    if (Number.isFinite(profile.connections)) connections.push('TokZip ' + count(profile.connections));
+    if (Number.isFinite(profile.upstream_connections)) connections.push('原上游 ' + count(profile.upstream_connections));
+    view.gateway.textContent = [profile.gateway, connections.length ? '当前连接 ' + connections.join(' / ') : ''].filter(Boolean).join(' · ');
+    view.warning.hidden = !profile.error;
+    view.warning.textContent = profile.error || '';
+    const antigravity = /antigravity/i.test([profile.name, ...(profile.agents || [])].join(' '));
+    view.hint.hidden = bypassed || !antigravity || !(profile.upstream_connections > 0) || profile.connections > 0;
+    view.hint.textContent = view.hint.hidden ? '' : '目前仅观察到原上游连接。请在下次正常重开 Antigravity 后复查。';
+    view.diagnostic.replaceChildren(node('p', diagnosis(profile)));
+    if (!stats) {
+      view.numbers.replaceChildren(node('div', '本机数据暂不可用', 'muted'));
+      return;
+    }
+    const upload = savings(stats.total_raw_bytes, stats.total_wire_bytes);
+    const download = savings(stats.downlink_raw_bytes, stats.downlink_wire_bytes);
+    view.numbers.replaceChildren(metric('本机请求', count(stats.total_requests)), metric('成功加速', count(stats.accelerated_requests)),
+      metric('上行' + upload.label, upload.amount, upload.style), metric('下行' + download.label, download.amount, download.style));
+    view.diagnostic.append(node('p', `累计透传 ${count(stats.passthrough_conns)} 个连接 · 小包直连 ${count(stats.direct_small_requests)} 次 · 回退直连 ${count(stats.fail_open_requests)} 次`, 'muted'),
+      node('p', `流错误 ${count(stats.stream_errors)} 次 · 结果不确定 ${count(stats.uncertain_requests)} 次`, stats.stream_errors || stats.uncertain_requests ? 'warn' : 'muted'),
+      node('p', `上行 ${upload.pair} · 下行 ${download.pair}`, 'muted'));
+  }
+  function cell(label, value, note = '', style = '') {
+    const item = node('td');
+    item.setAttribute('data-label', label);
+    const content = node('div', value, style);
+    if (note) content.append(node('small', note));
+    item.append(content);
+    return item;
+  }
+  function row(...items) {
+    const record = node('tr');
+    record.append(...items);
+    return record;
+  }
+  function message(columns, text) {
+    const item = node('td', text, 'empty');
+    item.colSpan = columns;
+    return row(item);
+  }
+  function relayRows(profile, bypassed) {
+    if (bypassed) return [message(6, profile.name + ' · 加速已暂停，中继检查随之暂停。')];
+    const health = profile.health;
+    if (!health?.relays?.length) return [message(6, profile.name + ' · ' + (health ? '未配置中继' : '暂无中继检查结果'))];
+    const checked = new Date(health.checked_at);
+    const stamp = Number.isFinite(checked.getTime()) ? clock(checked) : '—';
+    return health.relays.map(relay => {
+      const active = profile.stats?.active_relay;
+      const status = !profile.stats ? '本机状态未知' : active === relay.name ? '当前选用' : '未选用';
+      const result = savings(relay.raw_bytes, relay.wire_bytes);
+      return row(cell('通道 / 中继', `${profile.name} / ${relay.name}`, status),
+        cell('健康检查', relay.ok ? '可用' : '检查失败', relay.ok ? count(relay.latency_ms) + ' ms' : relay.error, relay.ok ? 'ok' : 'bad'),
+        cell('请求数', relay.ok ? count(relay.reqs) : '—'), cell('原始 → 实传', relay.ok ? result.pair : '—'),
+        cell('上行净节省', relay.ok ? result.text : '—', relay.ok ? result.percent : '', relay.ok ? result.style : ''),
+        cell('检查时间', stamp));
+    });
+  }
+  function requestRows(profile) {
+    const recent = profile.stats?.recent;
+    if (!recent?.length) return [message(7, profile.name + ' · ' + diagnosis(profile))];
+    return recent.slice(-12).reverse().map(request => {
+      const via = request.via || '';
+      const route = via.startsWith('relay:') ? '中继 ' + via.slice(6) : viaNames[via] || via || '—';
+      const failed = request.error || !request.status || request.status >= 400;
+      return row(cell('时间', request.time || '—', '', 'mono'), cell('通道', profile.name), cell('请求路径', request.path || '—', '', 'mono'),
+        cell('处理方式', route), cell('原始 → 实传', savings(request.raw_bytes, request.wire_bytes).pair),
+        cell('耗时', Number.isFinite(request.elapsed_ms) ? count(request.elapsed_ms) + ' ms' : '—'),
+        cell('结果', request.status || '—', request.error, failed ? 'bad' : 'ok'));
+    });
+  }
+  let channelKey, views;
+  function render(profiles, bypassed) {
+    totals(profiles);
+    const banner = byId('hubPause');
+    banner.hidden = !bypassed;
+    banner.textContent = bypassed ? '加速已暂停，新连接按旁路转发。重新打开统一入口即可恢复。下方保留本次启动以来的累计数据。' : '';
+    const key = JSON.stringify(profiles.map(profile => [profile.name, profile.admin_url]));
+    if (key !== channelKey) {
+      channelKey = key;
+      views = profiles.map(makeChannel);
+      byId('channels').replaceChildren(...views.map(view => view.card));
+    }
+    profiles.forEach((profile, index) => updateChannel(views[index], profile, bypassed));
+    byId('relays').replaceChildren(...profiles.flatMap(profile => relayRows(profile, bypassed)));
+    byId('history').replaceChildren(...profiles.flatMap(requestRows));
+  }
+  let timer, current, updated = '', paused = false, failed = false;
+  function indicator() {
+    const stopped = paused || document.hidden;
+    const live = byId('live');
+    live.textContent = stopped ? '已暂停' : failed ? '刷新失败' : updated ? '自动刷新 · 3 秒' : '读取中';
+    live.className = 'signal ' + (stopped ? 'muted' : failed ? 'bad' : updated ? 'ok' : 'muted');
+    byId('pause').textContent = paused ? '恢复刷新' : '暂停刷新';
+    byId('refresh').disabled = Boolean(current);
+    const notice = byId('notice');
+    notice.hidden = !failed && !stopped;
+    const reason = failed ? '读取本机状态失败。' : '自动刷新已暂停。';
+    notice.textContent = reason + (updated ? `当前显示 ${updated} 的快照。` : '暂无可用快照。');
+  }
+  async function refresh() {
+    if (document.hidden || current) return;
+    clearTimeout(timer);
+    const controller = new AbortController();
+    current = controller;
+    indicator();
+    const timeout = setTimeout(() => controller.abort(), 7000);
+    try {
+      const response = await fetch('/api/status', {cache: 'no-store', signal: controller.signal});
+      if (!response.ok) throw new Error('status unavailable');
+      const data = await response.json();
+      if (current !== controller) return;
+      if (!Array.isArray(data.profiles) || !data.profiles.length) throw new Error('no profiles');
+      render(data.profiles, data.paused === true);
+      updated = clock(new Date());
+      failed = false;
+    } catch {
+      if (current === controller) failed = true;
+    } finally {
+      clearTimeout(timeout);
+      if (current === controller) {
+        current = null;
+        indicator();
+        if (!paused && !document.hidden) timer = setTimeout(refresh, 3000);
+      }
+    }
+  }
+  function sync() {
+    if (!paused && !document.hidden) return refresh();
+    clearTimeout(timer);
+    current?.abort();
+    current = null;
+    indicator();
+  }
+  byId('pause').addEventListener('click', () => { paused = !paused; sync(); });
+  byId('refresh').addEventListener('click', refresh);
+  document.addEventListener('visibilitychange', sync);
+  sync();
+})();
+</script>
+</body>
+</html>

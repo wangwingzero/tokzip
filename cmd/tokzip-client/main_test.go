@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -442,6 +443,103 @@ func TestSelectRouteCoLocatedBroadband(t *testing.T) {
 	m, r = app.selectRoute(netdetect.Status{EffectiveMode: netdetect.ModeSatellite, Override: "auto", InitialRTO: 2000})
 	if m != netdetect.ModeSatellite || r == nil || r.profile.Name != "relay-b" {
 		t.Fatalf("expected satellite+relay-b default fallback, got mode=%s relay=%v", m, r)
+	}
+}
+
+func autoBroadbandConfig(test *testing.T, args ...string) Config {
+	test.Helper()
+	root := test.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"auto_broadband":true}`), 0600); err != nil {
+		test.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "mode.override"), []byte("bypass"), 0600); err != nil {
+		test.Fatal(err)
+	}
+	flags := flag.NewFlagSet("tokzip-client", flag.ContinueOnError)
+	paths := bindInstancePaths(flags)
+	if err := flags.Parse(append([]string{"-data-dir", root}, args...)); err != nil {
+		test.Fatal(err)
+	}
+	cfg, err := paths.loadConfig(flags, false)
+	if err != nil {
+		test.Fatal(err)
+	}
+	return cfg
+}
+
+func TestAutoBroadbandFlagAndStats(test *testing.T) {
+	for _, sample := range []struct {
+		name    string
+		args    []string
+		enabled bool
+	}{
+		{"enabled", []string{"-auto-broadband"}, true},
+		{"default off despite config", nil, false},
+		{"disabled", []string{"-auto-broadband=false"}, false},
+	} {
+		test.Run(sample.name, func(test *testing.T) {
+			cfg := autoBroadbandConfig(test, sample.args...)
+			cfg.Relays = []RelayProfile{{Name: "primary", Default: true, BroadbandDedup: true}}
+			app := NewClientApp(cfg, nil)
+			mode, relay := app.selectRoute(netdetect.Status{Override: "auto", EffectiveMode: netdetect.ModeBypass})
+			if sample.enabled {
+				if mode != netdetect.ModeBroadbandDedup || relay != app.relays[0] {
+					test.Errorf("expected primary broadband route, got %s, %v", mode, relay)
+				}
+			} else if mode != netdetect.ModeBypass || relay != nil {
+				test.Errorf("expected bypass, got %s, %v", mode, relay)
+			}
+			response := httptest.NewRecorder()
+			app.handleStats(response, httptest.NewRequest(http.MethodGet, "/stats", nil))
+			var stats map[string]any
+			if err := json.Unmarshal(response.Body.Bytes(), &stats); err != nil {
+				test.Fatal(err)
+			}
+			if stats["auto_broadband"] != sample.enabled || stats["effective_mode"] != "bypass" {
+				test.Errorf("expected auto_broadband=%t during explicit bypass, got %v, %v", sample.enabled, stats["auto_broadband"], stats["effective_mode"])
+			}
+		})
+	}
+}
+
+func TestAutoBroadbandRoutePriority(test *testing.T) {
+	cfg := autoBroadbandConfig(test, "-auto-broadband")
+	cfg.Relays = []RelayProfile{
+		{Name: "local", MatchHosts: []string{"local.test"}, BroadbandDedup: true},
+		{Name: "disabled", MatchHosts: []string{"disabled.test"}},
+		{Name: "primary", Default: true, BroadbandDedup: true},
+	}
+	app := NewClientApp(cfg, nil)
+	for _, sample := range []struct {
+		host, override string
+		base, wantMode netdetect.Mode
+		wantRelay      string
+	}{
+		{"other.test", "auto", netdetect.ModeBypass, netdetect.ModeBroadbandDedup, "primary"},
+		{"local.test", "auto", netdetect.ModeBypass, netdetect.ModeBroadbandDedup, "local"},
+		{"disabled.test", "auto", netdetect.ModeBypass, netdetect.ModeBypass, ""},
+		{"other.test", "bypass", netdetect.ModeBypass, netdetect.ModeBypass, ""},
+		{"other.test", "auto", netdetect.ModeMetered, netdetect.ModeMetered, "primary"},
+		{"other.test", "auto", netdetect.ModeSatellite, netdetect.ModeSatellite, "primary"},
+		{"local.test", "satellite-lossless", netdetect.ModeSatelliteLossless, netdetect.ModeSatelliteLossless, "local"},
+		{"disabled.test", "broadband-dedup", netdetect.ModeBroadbandDedup, netdetect.ModeBroadbandDedup, "disabled"},
+	} {
+		app.setActiveProxyHost(sample.host)
+		mode, relay := app.selectRoute(netdetect.Status{Override: sample.override, EffectiveMode: sample.base})
+		var name string
+		if relay != nil {
+			name = relay.profile.Name
+		}
+		if mode != sample.wantMode || name != sample.wantRelay {
+			test.Errorf("host=%s override=%s base=%s: got %s/%q, want %s/%q", sample.host, sample.override, sample.base, mode, name, sample.wantMode, sample.wantRelay)
+		}
+	}
+	for _, profiles := range [][]RelayProfile{nil, {{BroadbandDedup: true}}, {{Default: true}}} {
+		cfg.Relays = profiles
+		mode, relay := NewClientApp(cfg, nil).selectRoute(netdetect.Status{Override: "auto", EffectiveMode: netdetect.ModeBypass})
+		if mode != netdetect.ModeBypass || relay != nil {
+			test.Errorf("expected bypass without an eligible default, got %s, %v", mode, relay)
+		}
 	}
 }
 

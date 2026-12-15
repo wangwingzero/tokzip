@@ -22,7 +22,7 @@ func TestDashboardRelayCapabilities(test *testing.T) {
 		{"gzip on", `,"cache_capacity_bytes":268435456,"max_inner_bytes":67108864,"downlink_gzip":true`},
 	} {
 		test.Run(fixture.name, func(test *testing.T) {
-			payload := `{"ok":true,"cache_bytes":25165824` + fixture.fields + `}`
+			payload := `{"ok":true,"cache_bytes":25165824,"reqs":19,"raw_bytes":4096,"wire_bytes":1024` + fixture.fields + `}`
 			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 				if request.URL.Path != "/healthz" {
 					http.NotFound(writer, request)
@@ -44,7 +44,7 @@ func TestDashboardRelayCapabilities(test *testing.T) {
 			if err := json.Unmarshal([]byte(payload), &want); err != nil {
 				test.Fatal(err)
 			}
-			for _, field := range []string{"ok", "cache_bytes", "cache_capacity_bytes", "max_inner_bytes", "downlink_gzip"} {
+			for _, field := range []string{"ok", "cache_bytes", "cache_capacity_bytes", "max_inner_bytes", "downlink_gzip", "reqs", "raw_bytes", "wire_bytes"} {
 				actual, present := got[field]
 				expected, supplied := want[field]
 				if present != supplied || actual != expected {
@@ -88,10 +88,13 @@ const clearTimeout = callback => timers.delete(callback);
 const setInterval = setTimeout;
 const clearInterval = clearTimeout;
 const tick = () => new Promise(resolve => setImmediate(resolve));
-async function fireTimer() {
-  assert.equal(timers.size, 1);
-  const [callback, delay] = timers.entries().next().value;
-  assert.ok(delay > 0 && delay <= 15000);
+let now = 1000000;
+Date.now = () => now;
+async function fireTimer(delay = 2000) {
+  const matching = [...timers].filter(([, interval]) => interval === delay);
+  assert.equal(matching.length, 1, 'expected one timer at ' + delay + 'ms, have ' + [...timers.values()]);
+  const [[callback]] = matching;
+  now += delay;
   timers.delete(callback);
   callback();
   await tick();
@@ -105,13 +108,17 @@ const stats = {mode: {override: 'auto'}, effective_mode: 'broadband-dedup', imag
   started_at: '2026-12-14T10:00:00Z', uptime_sec: 20, active_relay: 'local', total_requests: 2,
   stream_errors: 2, uncertain_requests: 1, warm_requests: 0, warm_saved_percent: 0, recent: []};
 const relay = {ok: true, name: 'local', cache_bytes: 25165824, cache_chunks: 128, missing_reqs: 0, recipes_cached: 4,
-  latency_ms: 32, cache_capacity_bytes: 33554432, max_inner_bytes: 10485760, downlink_gzip: false};
+  latency_ms: 32, cache_capacity_bytes: 33554432, max_inner_bytes: 10485760, downlink_gzip: false,
+  reqs: 19, raw_bytes: 4096, wire_bytes: 1024};
+const health = {relays: [relay], checked_at: '2026-12-14T10:00:20Z'};
 let modeOK = true;
 let modeReply = {override: 'auto', effective_mode: 'broadband-dedup'};
 let stall = '';
 let stalledSignal;
 let offline = false;
 const calls = [];
+const statsCount = () => calls.filter(path => path === '/stats?limit=200').length;
+const healthCount = () => calls.filter(path => path === '/relay-health').length;
 const fetch = async (path, options) => {
   calls.push(path);
   if (offline) throw new Error('offline');
@@ -120,7 +127,7 @@ const fetch = async (path, options) => {
     return new Promise((resolve, reject) => stalledSignal?.addEventListener('abort', () => reject(stalledSignal.reason)));
   }
   if (path.startsWith('/mode?')) return {ok: modeOK, status: modeOK ? 200 : 400, json: async () => modeReply};
-  return {ok: true, json: async () => path === '/relay-health' ? {relays: [relay]} : JSON.parse(JSON.stringify(stats))};
+  return {ok: true, json: async () => path === '/relay-health' ? {...health, active_relay: stats.active_relay} : JSON.parse(JSON.stringify(stats))};
 };
 `
 	ctx, cancel := context.WithTimeout(test.Context(), 15*time.Second)
@@ -198,40 +205,142 @@ assert.match(JSON.stringify(get('reqTbody').children), /无匹配/);
 func TestDashboardPolling(test *testing.T) {
 	runDashboardScript(test, `
 await tick();
-assert.equal(calls.length, 1);
+assert.equal(statsCount(), 1);
+assert.equal(healthCount(), 1);
 await hide(true);
 assert.equal(timers.size, 0);
+assert.equal(get('hzRelayChips').children.length, 0);
 await hide(false);
-assert.equal(calls.length, 2);
+assert.equal(statsCount(), 2);
+assert.equal(healthCount(), 2);
 stall = '/stats';
 await fireTimer();
 get('btnRefresh').click();
 get('btnRefresh').click();
-assert.equal(calls.length, 3);
+assert.equal(statsCount(), 3);
 await hide(true);
 assert.ok(stalledSignal.aborted);
 assert.equal(timers.size, 0);
 await hide(false);
-assert.equal(calls.length, 4);
-await fireTimer();
+assert.equal(statsCount(), 4);
+await fireTimer(5000);
 assert.ok(stalledSignal.aborted);
 assert.match(get('liveText').textContent, /离线/);
 stall = '';
 await fireTimer();
 assert.match(get('liveText').textContent, /实时/);
 assert.doesNotMatch(get('actionMsg').textContent, /失败|超时/);
+assert.equal(healthCount(), 3);
 get('btnPause').click();
+assert.equal(get('hzRelayChips').children.length, 0);
 await hide(true);
 await hide(false);
 assert.equal(timers.size, 0);
-assert.equal(calls.length, 5);
+assert.equal(statsCount(), 5);
 get('btnRefresh').click();
 await tick();
-assert.equal(calls.length, 6);
+assert.equal(statsCount(), 6);
+assert.equal(healthCount(), 3);
 assert.equal(timers.size, 0);
 get('btnPause').click();
 await tick();
-assert.equal(calls.length, 7);
+assert.equal(statsCount(), 7);
+assert.equal(healthCount(), 4);
+`)
+}
+
+func TestDashboardIndependentHealthPolling(test *testing.T) {
+	runDashboardScript(test, `
+await tick();
+assert.equal(healthCount(), 1);
+for (let round = 0; round < 14; round++) await fireTimer();
+assert.equal(healthCount(), 1);
+stall = '/relay-health';
+await fireTimer();
+assert.equal(healthCount(), 2);
+assert.equal(get('btnHealth').disabled, true);
+get('btnHealth').click();
+get('btnHealth').click();
+stats.total_requests = 3;
+stats.recent = [{path: '/responses', status: 200, via: 'relay:local'}];
+await fireTimer();
+assert.equal(statsCount(), 17);
+assert.equal(get('tableCount').textContent, '1 / 1 条');
+assert.equal(healthCount(), 2);
+assert.equal(stalledSignal.aborted, false);
+offline = true;
+await fireTimer();
+assert.equal(stalledSignal.aborted, true);
+assert.equal(get('hzReqCount').textContent, '—');
+assert.match(get('liveText').textContent, /离线/);
+offline = false;
+await fireTimer();
+assert.equal(healthCount(), 3);
+stats.started_at = '2026-12-14T11:00:00Z';
+await fireTimer();
+assert.equal(stalledSignal.aborted, true);
+stall = '';
+await fireTimer();
+assert.equal(healthCount(), 4);
+assert.match(get('hzReqCount').textContent, /19/);
+`)
+}
+
+func TestDashboardSeparateRelayAndLocalSamples(test *testing.T) {
+	runDashboardScript(test, `
+await tick();
+assert.match(get('hzReqCount').textContent, /19/);
+assert.equal(get('hzRawBytes').textContent, '4.0 KB');
+assert.equal(get('hzWireBytes').textContent, '1.0 KB');
+assert.match(get('hzSaved').textContent, /3\.0 KB.*75\.0%/);
+assert.match(get('reqCountTag').textContent, /0 \/ 2/);
+assert.equal(get('tableCount').textContent, '0 / 0 条');
+const emptyMessage = () => get('reqTbody').children[0].children[0].textContent;
+assert.match(emptyMessage(), /结束|完成/);
+stats.total_requests = 0;
+stats.active_relay = '';
+stats.effective_mode = 'bypass';
+stats.passthrough_conns = 0;
+await fireTimer();
+assert.match(emptyMessage(), /旁路.*bypass/);
+assert.match(emptyMessage(), /接入/);
+assert.doesNotMatch(get('savedPctVal').textContent, /%/);
+assert.doesNotMatch(get('ampVal').textContent, /x/);
+await fireTimer();
+assert.match(get('hzScope').textContent, /local.*未使用/);
+assert.match(get('hzReqCount').textContent, /19/);
+assert.equal(get('tableCount').textContent, '0 / 0 条');
+stats.passthrough_conns = 7;
+await fireTimer();
+assert.match(emptyMessage(), /透传.*7/);
+assert.doesNotMatch(emptyMessage(), /接入/);
+stats.effective_mode = 'metered';
+await fireTimer();
+assert.match(emptyMessage(), /透传.*7/);
+assert.doesNotMatch(emptyMessage(), /bypass/);
+stats.passthrough_conns = 0;
+await fireTimer();
+assert.match(emptyMessage(), /接入/);
+relay.raw_bytes = 0;
+relay.wire_bytes = 0;
+relay.reqs = 0;
+get('btnHealth').click();
+await tick();
+assert.doesNotMatch(get('hzSaved').textContent, /%|NaN|Infinity/);
+relay.raw_bytes = 512;
+relay.wire_bytes = 768;
+relay.reqs = 1;
+get('btnHealth').click();
+await tick();
+assert.match(get('hzSaved').textContent, /多传.*256 B/);
+relay.ok = false;
+get('btnHealth').click();
+await tick();
+assert.equal(get('hzReqCount').textContent, '—');
+assert.equal(get('hzRawBytes').textContent, '—');
+assert.equal(get('hzWireBytes').textContent, '—');
+assert.equal(get('hzSaved').textContent, '—');
+assert.match(get('liveText').textContent, /实时/);
 `)
 }
 
@@ -245,6 +354,8 @@ async function probe() {
 }
 function assertCleared() {
   assert.equal(get('hzRelayChips').children.length, 0);
+  assert.equal(get('hzReqCount').textContent, '—');
+  assert.equal(get('hzSaved').textContent, '—');
   assert.equal(get('hzPctTxt').textContent, '');
   assert.doesNotMatch(get('hzCacheMain').textContent, /24/);
   assert.doesNotMatch(get('hzMetaSub').textContent, /local/);
@@ -287,19 +398,22 @@ await tick();
 await hide(true);
 assert.ok(stalledSignal.aborted);
 assert.equal(timers.size, 0);
+stall = '';
 await hide(false);
 assert.equal(get('btnHealth').disabled, false);
 stall = '/relay-health';
 get('btnHealth').click();
 await tick();
-await fireTimer();
+await fireTimer(10000);
 assert.ok(stalledSignal.aborted);
 assertCleared();
+assert.match(get('hzMetaSub').textContent, /超时/);
+assert.match(get('liveText').textContent, /实时/);
 assert.equal(get('btnHealth').disabled, false);
 stall = '/mode';
 get('modeSelect').change({target: {value: 'satellite'}});
 await tick();
-await fireTimer();
+await fireTimer(10000);
 assert.ok(stalledSignal.aborted);
 assert.equal(get('modeSelect').disabled, false);
 assert.doesNotMatch(get('actionMsg').textContent, /正在核对/);

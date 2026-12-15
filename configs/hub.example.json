@@ -1,0 +1,21 @@
+{
+  "admin_addr": "127.0.0.1:10849",
+  "profiles": [
+    {
+      "name": "Magpie",
+      "data_dir": "../tokzip-magpie",
+      "agents": ["Claude Code", "Codex", "DSH"],
+      "process_names": ["magpie.exe"],
+      "magpie_cli": "C:\\Apps\\Magpie\\magpie.com",
+      "start_tray": true,
+      "auto_broadband": true
+    },
+    {
+      "name": "Antigravity",
+      "data_dir": "../tokzip-agy",
+      "agents": ["Antigravity"],
+      "process_names": ["language_server_windows_x64.exe"],
+      "auto_broadband": false
+    }
+  ]
+}

@@ -1,20 +1,22 @@
-# TokZip v1.1.0 — 给 AI 的部署手册
+# TokZip 主线部署手册
 
 普通用户可以只说一句：
 
-> 请按 https://github.com/wangwingzero/tokzip/blob/v1.1.0/AI_DEPLOY.md 给我常用的 AI 工具配置 TokZip，只问你无法确认的事项；Windows 请交付桌面快捷方式，并告诉我怎么验证和退回原入口。
+> 请按 https://github.com/wangwingzero/tokzip/blob/main/AI_DEPLOY.md 给我常用的 AI 工具配置 TokZip，只问你无法确认的事项。Windows 优先交付一个统一入口，告诉我怎样验证、暂停和恢复。
 
 也可以直接点名「只给 Claude Code CLI 配置」「检查 Codex 为什么没命中」。已有安装先用 [doctor](plugins/tokzip/skills/doctor/SKILL.md) 只读体检；需要安装或变更时再按 [setup](plugins/tokzip/skills/setup/SKILL.md) 执行。**不要把本手册转成问卷交还用户。**
 
 **先讲清数据流。** 对用户同意的推理主机，本地代理用受限 CA 终止 TLS，按内容分块，经加密连接把新块和引用发送给可信中继。中继重建请求、连接实际 API，能接触该请求的正文和认证信息。只用用户有权使用且信任的中继。节省的是重复上传字节，不保证减少计费 Token、服务端计算或首轮延迟。默认保留原图；有损转换必须另获同意。详见 [安全边界](SECURITY.md)。
 
-AI 执行顺序：[确认目标](#intake) → [核对实际接口](#agent-routing) → [选中继档位](#resources) → [校验同版文件](#download) → [交付入口](#entrypoints) → [验证](#verification) → [保留退路](#rollback)。
+**Windows 优先考虑[统一入口（Hub）](#windows-hub)。** 一个客户端进程运行多个通道，各自使用独立配置、端口和证书。Hub、可选的 Magpie 自动接入和 `-auto-broadband` 需要从同一主线提交构建。`v1.1.0` 发布包可按[单实例教程](#download)继续使用。两条安装路径分开选，已有兼容中继可以复用。
+
+AI 执行顺序：[确认目标](#intake) → [核对实际接口](#agent-routing) → [选中继档位](#resources) → [Windows Hub](#windows-hub) 或[单实例](#download) → [验证](#verification) → [保留退路](#rollback)。
 
 ---
 
-## 预编译产物清单（以目标 Release 的实际校验清单为准）
+## 单实例预编译产物清单（以目标 Release 的实际校验清单为准）
 
-固定使用同一标签（此版为 `v1.1.0`）：[Release 二进制与 SHA256SUMS.txt](https://github.com/wangwingzero/tokzip/releases/tag/v1.1.0) 和[对应源码及脚本](https://github.com/wangwingzero/tokzip/tree/v1.1.0/scripts)。不要把滚动分支的脚本、其他版本的二进制或本机旧文件混在一起。核对标签、提交和实际参数；若该版本尚未发布，先说明缺口。只有缺少兼容产物或无法取得 Release 时，经用户同意才可从已核实的同版源码构建（Go 1.24+、`CGO_ENABLED=0`），不要另写代理。**校验缺失、重复或不符时立即停下，不跳过验证，不自动改走源码。**
+单实例示范使用 `v1.1.0` 的 [Release 二进制与 SHA256SUMS.txt](https://github.com/wangwingzero/tokzip/releases/tag/v1.1.0) 和[同标签源码及脚本](https://github.com/wangwingzero/tokzip/tree/v1.1.0/scripts)。核对标签、提交和实际参数，不混用主线脚本和旧客户端。缺少兼容产物或无法取得 Release 时，可按已获授权的范围从已核实的同版源码构建（Go 1.24+、`CGO_ENABLED=0`）。**下载校验缺失、重复或不符时立即停止，不自动改走源码。**
 
 | 组件 | 平台 / 架构 | 预编译文件名 |
 | --- | --- | --- |
@@ -60,7 +62,7 @@ AI 执行顺序：[确认目标](#intake) → [核对实际接口](#agent-routin
    - 所有中继请求必须携带 256-bit 随机 `X-Relay-Auth`（服务端常量时间校验），鉴权失败或非法路径一律静默返回 `HTTP 404`。服务端块缓存与 Recipe 全部纯内存 LRU（零落盘）。
 5. **零侵入 IDE 本体原则**：
    - **严禁**修改 AI IDE 安装目录内的可执行文件、补丁脚本、系统桌面官方快捷方式或第三方多账号切换器的“主程序路径”设置。
-   - 使用独立启动器为新进程传递代理与证书环境，不改全局环境或永久代理。单实例程序可能复用旧窗口，不能把“启动成功”当成已经接入。
+   - 使用独立启动器给新进程传递代理与证书环境，不改全局环境或系统代理。经授权使用 Hub 的 Magpie 集成时，仅通过官方接口管理该应用原本为空的代理设置。单实例程序可能复用旧窗口，需另外核实实际连接。
 
 ---
 
@@ -176,9 +178,60 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X main.Version=c
 
 ## 4. 本地客户端部署（Windows / macOS / Linux）
 
+<a id="windows-hub"></a>
+
+### Windows 主线首选方案 · 一个 Hub 管理多个通道
+
+**先找真正的出站进程。** 通过同一 Magpie 网关调用模型的 Claude、Codex 和 DSH 通常只需一个网关通道。Antigravity 可保留独立通道和原有外部启动器。单独直连的 CLI、IDE 扩展和远端工作区按[实际请求路径](#agent-routing)评估。若只需旧版独立监控台，跳到[单实例下载](#download)。
+
+#### 准备主程序与清单
+
+在已核实的主线提交根目录执行，使用 Windows、Go 1.24+ 和同一提交的 `scripts/new-shortcut.ps1`。记录提交和本地构建文件的 SHA-256。以下命令创建新目录，已有安装先核实归属和备份，避免覆盖正在使用的文件。
+
+```powershell
+$HubDir = Join-Path $env:LOCALAPPDATA 'tokzip-hub'
+New-Item -ItemType Directory -Path $HubDir -ErrorAction Stop | Out-Null
+go build -trimpath -ldflags="-H=windowsgui" -o "$HubDir\tokzip-client.exe" ./cmd/tokzip-client
+if ($LASTEXITCODE -ne 0) { throw 'Hub build failed' }
+Copy-Item -LiteralPath '.\configs\hub.example.json' -Destination "$HubDir\hub.json" -ErrorAction Stop
+```
+
+`-H=windowsgui` 只用于 Windows 无控制台窗口的入口。若需查看 `-version`、`-verify-ca` 或诊断输出，用同一提交另建普通命令行版本 `go build -trimpath -o "$HubDir\tokzip-client-cli.exe" ./cmd/tokzip-client`。执行第 4.3 节时将 Windows 命令中的程序路径换成这个文件，`-data-dir` 指向对应通道。生成或检查证书时不要附加 `-hub`。
+
+按实际情况编辑 [hub.example.json](configs/hub.example.json) 的本地副本。示例中的路径和进程名只作占位，请移除不用的通道和可选项。
+
+- `admin_addr` 是统一看板地址，示例为 `127.0.0.1:10849`。各通道的 `name` 和 `data_dir` 分别保持唯一。`data_dir` 相对 `hub.json` 所在目录解析，通道内的 `cert_dir`、`override_path` 相对该通道目录解析。`agents` 供识别用途，`process_names` 用于查询进程连接。填入名称不会自动改写应用路由。
+- 每个目录先按第 4.2 和 4.3 节准备完整的 `config.json`、受限证书和信任关系。各通道的配置、本机缓存和模式覆盖文件相互独立。Hub 统一写入清单旁的 `hub.log`，使用一份 `tokzip-client.exe`，各通道目录无需放程序。清单不放 PSK、API 密钥或私钥。
+- Hub 管理端口和所有通道的 `listen_addr`、`admin_addr` 只允许 `127.0.0.1`，端口不能重复。两通道共需五个不同的本机端口。不要同时启动占用相同端口或目录的旧客户端。迁移时先确认归属，由用户在合适时间退出冲突实例，或改用独立目录和空闲端口。
+- `magpie_cli` 可省略，最多一个通道配置。填写支持官方代理设置接口的 `magpie.com`、`magpie.exe` 或 `magpie` 的本地绝对路径。Hub 通过 `settings get proxy` 检查原值，仅在为空时用 `settings set proxy` 填入本通道的 SOCKS5 地址。Hub 通过清单旁的 `hub.json.magpie` 记录归属，保留已有第三方设置。可选 `start_tray: true` 在确认网关未运行时尝试启动 Magpie 托盘。该集成不改系统代理、IDE 文件、Agent 的 API 基址或解密域。无需让 Agent 到本地网关的回环连接再经一次代理。
+- `auto_broadband` 按通道选择。仅在普通宽带的 `auto` 模式下、`match_hosts` 未匹配任何节点时，才允许使用同时标有 `default: true` 和 `broadband_dedup: true` 的中继。保留手动覆盖值。详见第 4.2 节。
+
+#### 交付桌面入口与可选登录自启
+
+清单和各通道就绪后，从同一源码目录创建统一快捷方式。此处 `-DataDir` 指向 Hub 程序目录。`-HubConfig` 不与 `-TargetExe`、`-OpenDashboard`、`-MonitorOnly` 或 `-LegacyAgy` 合用。
+
+```powershell
+.\scripts\new-shortcut.ps1 -Name 'AI' -DataDir $HubDir -HubConfig "$HubDir\hub.json"
+```
+
+桌面 `.lnk` 直接指向 `tokzip-client.exe -hub "<清单绝对路径>" -open`。它启动或复用同一配置的进程，清除暂停并打开[统一看板](http://127.0.0.1:10849/)（按清单地址调整）。关闭网页不停止代理。只想查看处于暂停状态的看板时，直接访问已确认归属的本地地址，不要执行 `-open`。
+
+用户需要登录自启时，另在**当前用户**的启动目录创建新快捷方式。`-Background` 省去 `-open`，登录时不打开浏览器，保留已设置的暂停状态。生成器拒绝覆盖已有 `.lnk`。交付前只读检查两个入口实际的目标、工作目录和参数。
+
+```powershell
+$StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'TokZip AI.lnk'
+.\scripts\new-shortcut.ps1 -Name 'AI' -DataDir $HubDir -HubConfig "$HubDir\hub.json" -Background -OutputPath $StartupLink
+```
+
+**暂停全部通道**可执行 `& "$HubDir\tokzip-client.exe" -hub "$HubDir\hub.json" -pause`。该操作在清单旁写入 `hub.json.paused` 标记，保持本地代理可用，让各通道临时无损透传，同时撤回仍由 Hub 管理的 Magpie 代理设置。重新使用桌面入口或 `-hub <hub.json> -open` 即可恢复。无需停止代理或覆盖通道原来的手动模式。
+
+若某个通道的证书无法读取、未受信任或没有匹配的域名，Hub 保留该通道的本地监听并仅透传，同时显示告警，暂缓接管 Magpie。修好配置后在空闲时重新启动 Hub。清单、端口和证书只在启动时加载，改动前先暂停并确认应用有可用的备用出口。运行期间请保留清单旁的 `.lock` 和 `.magpie` 文件。
+
+按[验收步骤](#verification)逐通道核对。看板汇总本机统计、远端累计、透传和实际进程连接数。远端累计包含中继启动以来所有客户端的流量。共享出口时，单凭这些数字无法判定每个下游 CLI 是否使用该网关。看板的「暂停刷新」只暂停页面更新。需要单独启动 GUI 或 CLI 时，按[外部启动器说明](#entrypoints)为相应通道指定 `--client-dir` 和 `--no-start`，避免重复拉起客户端。
+
 <a id="download"></a>
 
-### 4.1 下载并校验预编译二进制
+### 4.1 单实例下载与校验
 
 **先确定实例目录。** 默认目录是 Windows `%LOCALAPPDATA%\tokzip` 或 macOS/Linux `~/.local/share/tokzip`。给不同目标或信任范围建独立目录，例如 `tokzip-claude`、`tokzip-codex`、`tokzip-dsh`。下文以 `tokzip-claude` 为例，实际操作时统一替换；每个目录内保存本实例的程序、配置、受限 CA、日志和模式覆盖。两个同时运行的实例还需要两对不同的回环端口，不能复用相同的代理或管理端口。
 
@@ -284,7 +337,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X main.Version=c
   - `upstream_socks5`: `"direct"`，并设 `"direct_relay": true`。此时非白名单流量与中继连接均直接由本机 TCP 拨号，无需本地 SOCKS5 代理。
 - **多中继自动匹配（可选）**：
   - 在 `relays` 数组配置多个 `RelayProfile`（含 `name`、`match_hosts`、`relay_url`、`relay_psk`、`relay_cert_sha256`、`broadband_dedup`、`direct_relay`、`default`），并可选填写 `v2ray_config_path` 供 `tokzip-client` **只读解析**当前选中节点，实现本地→同地中继→API 同区就近匹配（绝不修改或重启上游代理）。
-- **普通宽带首次使用**：`auto` 仅当上游节点主机名或 IP 命中 `match_hosts` 且该中继启用 `broadband_dedup` 时走中继，否则 `bypass`。两份示例均无节点匹配；`default: true`、`direct_relay: true` 都不会强制开启去重。首次验收请在看板选择 `broadband-dedup`，使用默认中继或匹配到的中继。只有 Windows 会自动探测网络状态；其他系统如需计费/卫星模式，请手动选择。
+- **普通宽带首次使用**时，`auto` 优先检查上游节点主机名或 IP 与 `match_hosts` 的匹配，命中且该中继启用 `broadband_dedup` 才走中继。两份单实例示例均无节点匹配，默认 `bypass`。主线可在 `hub.json` 对应通道写 `"auto_broadband": true`，独立客户端则加 `-auto-broadband` 启动参数，不能写在 `config.json` 中。仅 `auto` 且无匹配时，才允许回退到显式标为 `default: true` 和 `broadband_dedup: true` 的中继。已匹配但禁用去重的节点不触发回退，已有手动模式优先。首次验收也可在看板手动选 `broadband-dedup`。只有 Windows 自动探测网络状态，其他系统如需计费或卫星模式，请手动选择。
 - **图片**：示例及未配置时均为 `image_slim_enabled: false`。仅当此项为 `true` 且生效模式为 `satellite`（包括自动进入）时，部分内嵌 PNG/JPEG 会被有损缩放或转码为 JPEG。需要保留原图时保持关闭或选择 `satellite-lossless`。
 
 单一主机示例（仅适用于已确认通过 Anthropic 官方 API 的情形；其他 Agent 按第 5 节替换，不能照抄域名）。凭据和指纹占位符仅在本机私有文件内替换，不能粘贴进对话：
@@ -343,9 +396,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X main.Version=c
 
 <a id="entrypoints"></a>
 
-### 4.4 零侵入启动与监控台
+### 4.4 独立监控台与外部启动器
 
-先确认是哪个目录里哪个进程在监听两个回环端口，并确认配置、证书、模式路径都属于该实例。未运行时，仅经授权启动该目录的 `tokzip-client -data-dir <目录>` 或交互监控台；已运行时只复用已确认的实例。**只有监听成功不代表就是 TokZip。**
+先确认监听两个回环端口的进程、配置、证书和模式路径。单实例可启动该目录的 `tokzip-client -data-dir <目录>` 或交互监控台。若由 [Hub](#windows-hub) 运行，只复用已核实的通道。跳过独立监控台的创建步骤，需要启动目标应用时使用已配置的入口或外部启动器。
 
 **Windows：由 AI 建好并交付 `.lnk`，不要只发命令。** 在同标签的稳定源码目录中，使用同目录的 [new-shortcut.ps1](scripts/new-shortcut.ps1) 和 [monitor.ps1](scripts/monitor.ps1)，从下面各例按实际情况选用，不要全跑。`-Name` 是显示名，不会自动找到同名 Agent。需要启动的 GUI 用实际存在的 `.exe` 绝对路径，不能用 CLI 包装脚本、带参数字符串或旧快捷方式代替。商店应用没有可靠的可执行文件入口时使用 `-MonitorOnly`，不要据此声称已接入。
 
@@ -361,7 +414,7 @@ $Dir = Join-Path $env:LOCALAPPDATA 'tokzip-claude'
 - 可选独立看板：`.\scripts\new-shortcut.ps1 -Name 'Claude Code 看板' -DataDir $Dir -OpenDashboard`。双击时可能先按需启动所选 TokZip 客户端，然后只打开网页看板，不常驻控制台、不启动目标应用。不要搭配 `-TargetExe` 或 `-MonitorOnly`。默认在当前用户桌面建 `<名称> - TokZip 加速监控台.lnk`，可用 `-OutputPath <完整路径.lnk>` 指定已有目录内的新位置；已存在时不覆盖，改名或请用户确认保留哪个。
 - 交付前只读核实 `.lnk` 的实际路径、目标脚本、`-DataDir` 和选项；不要用双击验证来意外启动应用。`-LegacyAgy` 仅供监控脚本在**同一 `-DataDir`** 内识别旧版 AGY 过渡，不是自动迁移、跨目录接管或新装默认选项。
 
-**交互 CLI：单独交付可在原项目终端运行的命令。** 确认该实例已就绪后，在 Windows 将 `$CliExe` 设置为实际可执行文件绝对路径，运行：
+**交互 CLI 需要在用户的项目终端运行。** 确认所选通道已就绪，将 `$CliExe` 设为实际可执行文件绝对路径。独立版的 `$Dir` 是安装目录，Hub 的 `$Dir` 是对应通道的 `data_dir`，此时将命令中的 `"$Dir\tokzip-launch.exe"` 换成同一提交另行构建的外部启动器路径。已通过网关接入的工具可保留原入口，无需重复包装。
 
 ```powershell
 & "$Dir\tokzip-launch.exe" --client-dir $Dir --no-start --fallback-proxy= --dry-run --wait --exec $CliExe
@@ -382,7 +435,8 @@ macOS/Linux 对应形式：`"$DIR/tokzip-launch" --client-dir "$DIR" --no-start 
 
 先从目标进程的有效供应商设置、API 基址及已获准查看的脱敏记录，确认**谁在发请求、送到哪个主机与路径、使用什么传输**。下列只是候选线索，不是预设白名单，不要为几个产品一次勾选所有域名。
 
-- **Antigravity**：桌面 GUI 与 `agy` CLI 分开判断。桌面端可用默认启动器；核对真正发请求的语言服务。`daily-cloudcode-pa.googleapis.com`、`cloudcode-pa.googleapis.com`、`generativelanguage.googleapis.com` 是内置候选，只选实际使用的 `generateContent` / `streamGenerateContent` 主机。
+- **Magpie 网关**只覆盖已连接该网关的请求。分别确认 Claude、Codex、DSH 的桌面端、CLI 和扩展的有效基址。下游连本地网关，TokZip 接在 Magpie 到推理主机的出口。若已有第三方代理、版本不支持或未观察到出站连接，记录该路径尚未验证，保留现有设置。
+- **Antigravity** 的桌面 GUI 与 `agy` CLI 分开判断。桌面端沿用已配置的代理或外部启动器，核对真正发请求的语言服务。`daily-cloudcode-pa.googleapis.com`、`cloudcode-pa.googleapis.com`、`generativelanguage.googleapis.com` 是内置候选，只选实际使用的 `generateContent` / `streamGenerateContent` 主机。
 - **Claude Code**：终端用 `--wait --exec`。官方 API 常见 `api.anthropic.com` 的 `/v1/messages`；用户配置了网关或其他提供商时，以生效基址和真实请求路径为准，不自动添加官方主机。
 - **Codex**：区分桌面应用、CLI、IDE 扩展及其后台进程。API 提供商可能使用 `api.openai.com` 的 `/v1/responses` 或自定义网关。订阅登录不等于 API 路由；若实际使用混合登录/会话站点、WebSocket 或不受该代理控制的后台服务，先报告不适用或待验证，不把整个站点纳入解密范围。
 - **DSH（DeepSeek Harness）**：按实际 `dsh` 命令、当前提供商和路由配置识别。若实际使用 DeepSeek API，候选是 `api.deepseek.com` 的 `/chat/completions` 或 `/v1/chat/completions`；兼容网关也可能走 `/messages` 或 `/responses`。有回退路由时区分本轮真正命中的主机；不要为了覆盖备用服务自动增加域名。
@@ -425,21 +479,22 @@ macOS/Linux 对应形式：`"$DIR/tokzip-launch" --client-dir "$DIR" --no-start 
 ### 阶段一：管道健康（Plumbing Healthy）
 
 1. **二进制完整性与版本核验**：
-   - Release 产物必须通过对应 `SHA256SUMS.txt` 校验；自行编译的组件另记源码版本和构建校验值。用对应目录的程序执行 `tokzip-server -version`、`tokzip-client -version`、`tokzip-launch --version`，核对监控及快捷方式脚本来自同一标签，不把磁盘版本视为运行版本。
+   - Release 产物必须通过对应 `SHA256SUMS.txt` 校验。自行编译的组件另记源码提交和构建校验值。用对应的普通命令行程序执行 `tokzip-server -version`、`tokzip-client -version`、`tokzip-launch --version`，核对脚本和客户端来源一致。Hub 的 Windows GUI 构建按文件哈希和监听进程核实。
 2. **源码编译/回归测试与本地基准（若从源码构建或需离线复现）**：
    - 在仓库根目录执行 `go vet ./...` 与 `go test -race -count=1 ./...`，确保 FastCDC 插字复用、Chunk #0 Recipe Δ `FindBestRun`、`428` 自愈补块、下行流式 Gzip 逐块 Flush、30 秒熔断 Fail-Open、X.509 Name Constraints 拒签、自定义域名与纯直连测试全部通过。
    - 可在开发机运行 `python3 scripts/bench.py`（Python 标准库 + Go 测试）检查合成负载。不得在共享小主机上运行，不能代替实机资源或真实对话验收。
 3. **服务端 TLS 1.3 + PSK 鉴权 + 404 隐身验证**：
    - 不带 `X-Relay-Auth` 访问中继 `/healthz` 必须返回 **`HTTP 404`**；
-   - 在第 4.4 节已启动或复用客户端后，从已确认归属的 `admin_addr` 检查 `/relay-health` 返回 HTTP 200，`relays` 数组非空且目标中继的 `ok` 为 `true`。此操作会让客户端访问配置的中继，离线任务跳过。逐项报告其他中继状态，响应不得含 PSK。
+   - 客户端就绪后，从已确认归属的各通道 `admin_addr` 检查 `/relay-health` 返回 HTTP 200，`relays` 数组非空且目标中继的 `ok` 为 `true`。此操作会让客户端访问配置的中继，离线任务跳过。逐项报告其他中继状态，响应不得含 PSK。
    - 对照中继 `/healthz` 经 `relays[]` 返回的 `cache_capacity_bytes`、`max_inner_bytes`、`downlink_gzip` 核对档位。微型档前两项都应为 8388608，第三项为 `false`；旧端缺字段记作未知，不要推断为零或已关闭。
 4. **受限 CA 信任与作用域验证**：
    - 对对应实例运行 `tokzip-client -data-dir <目录> -verify-ca`；仅进程级信任时按第 4.3 节单独记录；
    - 确认 `ca.cer` 的 `PermittedDNSDomains` 仅包含预期白名单域名，绝不包含登录域名或通配符。
 5. **启动器自检**：
-   - 对实际目标执行 `tokzip-launch --client-dir <目录> --no-start --dry-run`，非默认目标加 `--exec <实际可执行文件>`，确认 `clientExists=true`、`exeExists=true`、代理和证书路径符合预期。不能用演练代替实际接入。
+   - Hub 核对桌面和登录入口、`hub.json.paused` 状态及每个通道的监听归属。需要外部启动器时再执行 `tokzip-launch --client-dir <目录> --no-start --dry-run`，非默认目标加 `--exec <实际可执行文件>`，确认目标程序、代理和证书路径。独立版核对 `clientExists=true`。Hub 通道目录可无本地程序，此时核对共享进程和实际监听情况。
 6. **本地看板与零密泄冒烟检查**：
-   - 使用对应实例的回环管理地址，不跟随重定向。核对 `GET /`（200 HTML）、`GET /stats?limit=10`（200 JSON）与第 3 步的 `/relay-health`；
+   - Hub 在清单的 `admin_addr` 核对统一看板。页面刷新会调用 `GET /api/status`，可能触发中继健康探测。仅本地检查时，使用 `HEAD /api/status` 和各通道 `/stats`，跳过网页刷新及 `/relay-health`。
+   - 各通道的统计与健康检查使用各自 `config.json` 中的回环管理地址，不跟随重定向。核对 `GET /`（200 HTML）、`GET /stats?limit=10`（200 JSON）与第 3 步的 `/relay-health`。
    - 断言三者响应体中**绝对不包含** `relay_psk` 或任何私钥片段。
 
 ### 阶段二：真实推理生效（Real Inference Verified）
@@ -458,7 +513,8 @@ macOS/Linux 对应形式：`"$DIR/tokzip-launch" --client-dir "$DIR" --no-start 
 
 ## 8. 退回原入口与按实例卸载
 
-- **暂时不用 TokZip**：用户保存工作后，自行退出需要切换的目标程序，从原厂图标或未注入代理的终端新开。不要强杀进程。`Q` 只退出监控台；删除 `.lnk` 或卸载插件也不会停止客户端或撤销证书信任。
+- **暂停 Hub** 时运行 `tokzip-client.exe -hub <hub.json> -pause`，核对 `hub.json.paused`、各通道透传和 Magpie 代理恢复情况。只要外部工具仍依赖这些本机端口，就让代理保持可用。登录后台启动保留暂停，桌面快捷方式的 `-open` 会恢复。只读检查时两种命令都不执行。取消登录自启时仅移除已确认属于本次配置的启动目录快捷方式。
+- **暂时不用独立版**时，用户保存工作后自行退出需要切换的目标程序，从原厂图标或未注入代理的终端新开。不要强杀进程。`Q` 只退出监控台，删除 `.lnk` 或卸载插件也不会停止客户端或撤销证书信任。
 - **保留代理、绕过中继**：用户在已确认实例的看板里选择 `bypass`，再新建连接、核对实际模式。这不是退出代理，也不保证已建立的连接立刻改变。只读诊断不代为切模式。
 - **撤销一次升级**：先列出这次更改的文件、实例及备份。让用户选择维护时间并退出对应实例，再仅恢复其程序、配置和原信任关系；若中继已经收紧限额，先恢复原档位再退旧客户端。重新检查版本、监听归属、证书和连通性。
 - **卸载需另外授权**：逐项确认本实例的 `.lnk`、私有目录、证书指纹和信任库，不按显示名批量删除根证书。不要移除其他实例仍依赖的文件或证书。服务端先确认没有其他使用者，由管理员单独撤销对应服务、入口和密钥。不要自动动现有代理、VPN、原厂快捷方式或其他实例。无法证明归属就保留并报告。
@@ -476,4 +532,4 @@ macOS/Linux 对应形式：`"$DIR/tokzip-launch" --client-dir "$DIR" --no-start 
 | **二进制帧格式** | `Magic = "AGYW"` + `Version = 2` + `Codec = 1`（`compress/flate` Level 6） |
 | **补块与限额** | 中继 `428` + `X-TokZip-Missing: 1` 允许有限补块；`413` 必须同时带 `X-TokZip-Bypass: 1` 和本次匹配的 `X-TokZip-Frame` 回执才能回退。普通 `428`/`413` 不重发；无标记的 `428` 只清空该中继的本地缓存索引。 |
 | **双通道与阈值** | 帧 `<= 32 KiB` 走 Fast HTTP/2 池，更大的帧走 Bulk 池；宽带模式 `< 64 KiB`（`broadband_min_bytes`）小请求走已配置上游。 |
-| **运行模式** | `auto`（普通宽带须同地匹配）/ `broadband-dedup`（按大小分流）/ `metered`（不设宽带门槛）/ `satellite`（可选有损图片转换）/ `satellite-lossless`（保留原图）/ `bypass`（旁路） |
+| **运行模式** | `auto`（普通宽带默认按节点匹配，主线可选 `auto_broadband` 回退）/ `broadband-dedup`（按大小分流）/ `metered`（不设宽带门槛）/ `satellite`（可选有损图片转换）/ `satellite-lossless`（保留原图）/ `bypass`（旁路） |
