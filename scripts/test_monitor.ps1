@@ -122,9 +122,20 @@ Assert-Check ($script:ReqHistory.Count -eq 0 -and $script:SeenReqKeys.Count -eq 
 Assert-Check ($script:LastVpsChecks.Count -eq 0 -and $script:DetailScrollOffset -eq 0) 'New session must clear probe results and scroll position'
 Update-RequestHistory ([pscustomobject]@{ uptime_sec = 21; recent = @($record) })
 Assert-Check ((Format-WarmSummary $script:Response) -eq '--(0)') 'Explicit zero warm count must override local history'
+$script:ReqHistory.Add([pscustomobject]@{ time = '12:00:01'; path = '/v1/usage'; reused_chunks = 1; raw_bytes = 0; wire_bytes = 55605; header_dedup_hit = $true })
 Assert-Check ((Format-WarmSummary ([pscustomobject]@{})) -match '75[.,]0%\(1\)') 'Missing warm fields must fall back to history'
+Assert-Check ((Format-WarmSummary ([pscustomobject]@{ warm_requests = 492; warm_raw_bytes = 0; warm_wire_bytes = 55605; warm_saved_percent = 0; header_dedup_hits = 492 })) -eq '--(0)') 'Legacy header-only warm metrics must not report 0 percent as body warm cache'
+Assert-Check ((Format-WarmSummary ([pscustomobject]@{ warm_requests = 492; warm_raw_bytes = 0; warm_saved_percent = 0 })) -eq '--(0)') 'Zero warm_raw_bytes must not report 0 percent even without warm_wire_bytes'
 Assert-Check ((Format-WarmSummary ([pscustomobject]@{ warm_requests = 10; warm_saved_percent = 0 })) -match '0[.,]0%\(10\)') 'Zero savings must remain zero'
 Assert-Check ((Format-WarmSummary ([pscustomobject]@{ warm_requests = 2; warm_raw_bytes = 200; warm_wire_bytes = 100 })) -match '50[.,]0%\(2\)') 'Use cumulative bytes when percent is absent'
+# Header-only relayed record (new reused_chunks=0 shape) must not depress or make cold first-round savings negative.
+$script:ReqHistory.Add([pscustomobject]@{ time = '12:00:02'; path = '/v1/usage'; reused_chunks = 0; new_chunks = 0; raw_bytes = 0; wire_bytes = 55605; via = 'relay:hk'; header_dedup_hit = $true })
+$script:ReqHistory.Add([pscustomobject]@{ time = '12:00:03'; path = '/v1/messages'; reused_chunks = 0; new_chunks = 2; raw_bytes = 100; wire_bytes = 25; via = 'relay:hk' })
+$coldLine = Build-DetailRowLine -Rec $script:ReqHistory[2]
+Assert-Check ($coldLine.Segments[0].Text -match '0/0H') 'Header-only dedup record should render H marker in detail row'
+Assert-Check ((Format-ColdSummary) -match '首轮75[.,]0%') 'Header-only relayed requests must not depress cold first-round savings'
+$script:ReqHistory.Add([pscustomobject]@{ time = '12:00:04'; path = '/v1/messages'; reused_chunks = 0; new_chunks = 2; raw_bytes = 100; wire_bytes = 250; via = 'relay:hk' })
+Assert-Check ((Format-ColdSummary) -match '首轮0[.,]0%') 'Negative cold savings must be clamped to 0 percent'
 Update-RequestHistory ([pscustomobject]@{ uptime_sec = 1 })
 Assert-Check ($script:ReqHistory.Count -eq 0) 'Uptime rollback must invalidate legacy history'
 

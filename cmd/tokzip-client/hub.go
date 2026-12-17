@@ -193,8 +193,12 @@ func (channel *hubChannel) syncGateway(ctx context.Context) {
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	defer func() {
-		if _, err := channel.bridge.sync(false); err != nil {
-			log.Print("hub: could not restore Magpie proxy on exit")
+		if _, err := channel.bridge.restoreOnExit(); err != nil {
+			if errors.Is(err, errMagpieOffline) {
+				log.Printf("hub: Magpie offline on exit; proxy restore deferred: %v", err)
+			} else {
+				log.Printf("hub: could not restore Magpie proxy on exit: %v", err)
+			}
 		}
 	}()
 	startTray := channel.profile.StartTray
@@ -206,7 +210,7 @@ func (channel *hubChannel) syncGateway(ctx context.Context) {
 		case <-ticker.C:
 		}
 		ready := channel.gatewayReady()
-		status, err := channel.bridge.sync(ready && ctx.Err() == nil)
+		status, err := channel.bridge.syncContext(ctx, ready && ctx.Err() == nil)
 		if err != nil {
 			status = "Magpie 代理设置未确认，将自动重试。"
 		} else if startTray && ready && status == magpieProxyReady && ctx.Err() == nil {

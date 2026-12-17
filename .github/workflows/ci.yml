@@ -59,4 +59,5 @@ jobs:
         shell: powershell
         run: |
           ./scripts/test_monitor.ps1
+          ./scripts/test_watchdog.ps1
           ./scripts/test_shortcut.ps1

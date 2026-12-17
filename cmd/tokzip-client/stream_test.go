@@ -6,12 +6,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,5 +180,187 @@ func TestDirectFailureAfterBypassCountsBothUploads(test *testing.T) {
 	app.handleInterceptedHTTP(writer, request, "origin.test")
 	if writer.Code != 502 || app.totalWireBytes.Load() != int64(sent) || len(app.history) != 1 || app.history[0].Error == "" {
 		test.Errorf("status=%d sent=%d recorded=%d history=%+v", writer.Code, sent, app.totalWireBytes.Load(), app.history)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func startTestProxyServer(t *testing.T, app *ClientApp) (string, *syncBuffer) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuffer{}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			app.handleInterceptedHTTP(w, r, "origin.test")
+		}),
+		ErrorLog: log.New(logs, "", 0),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return ln.Addr().String(), logs
+}
+
+func TestDirectEarlyPathsUnreadBodyKeepAliveNoPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		override   string
+		encoding   string
+		transport  func(*http.Request) (*http.Response, error)
+		wantStatus int
+	}{
+		{
+			name:       "bypass-upstream-error",
+			override:   "bypass",
+			transport:  func(req *http.Request) (*http.Response, error) { return nil, errors.New("dial failed") },
+			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name:     "bypass-upstream-early-401",
+			override: "bypass",
+			transport: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 401, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("unauthorized"))}, nil
+			},
+			wantStatus: 401,
+		},
+		{
+			name:       "unsupported-encoding-upstream-error",
+			override:   "metered",
+			encoding:   "br",
+			transport:  func(req *http.Request) (*http.Response, error) { return nil, errors.New("dial failed") },
+			wantStatus: http.StatusBadGateway,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			override := filepath.Join(t.TempDir(), "mode.override")
+			if err := os.WriteFile(override, []byte(tc.override), 0600); err != nil {
+				t.Fatal(err)
+			}
+			app := NewClientApp(Config{OverridePath: override, UpstreamSOCKS5: "direct", RelayURL: "https://example.test/v1/relay"}, nil)
+			app.directClient.Transport = roundTripFunc(tc.transport)
+			addr, logs := startTestProxyServer(t, app)
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: false, MaxIdleConnsPerHost: 1}}
+			defer client.CloseIdleConnections()
+			payload := bytes.Repeat([]byte("x"), 4096)
+			for i := 0; i < 5; i++ {
+				req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/messages", bytes.NewReader(payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				if tc.encoding != "" {
+					req.Header.Set("Content-Encoding", tc.encoding)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("request %d failed: %v (logs=%s)", i+1, err, logs.String())
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != tc.wantStatus {
+					t.Fatalf("request %d status=%d want=%d", i+1, resp.StatusCode, tc.wantStatus)
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+			if strings.Contains(logs.String(), "invalid concurrent Body.Read call") {
+				t.Fatalf("keep-alive server panicked: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestDirectForwardStripsExpectHeader(t *testing.T) {
+	override := filepath.Join(t.TempDir(), "mode.override")
+	if err := os.WriteFile(override, []byte("bypass"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app := NewClientApp(Config{OverridePath: override, UpstreamSOCKS5: "direct", RelayURL: "https://example.test/v1/relay"}, nil)
+	var gotExpect string
+	app.directClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotExpect = req.Header.Get("Expect")
+		_, _ = io.Copy(io.Discard, req.Body)
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	req := httptest.NewRequest(http.MethodPost, "https://origin.test/v1/messages", strings.NewReader("{}"))
+	req.Header.Set("Expect", "100-continue")
+	rec := httptest.NewRecorder()
+	app.handleInterceptedHTTP(rec, req, "origin.test")
+	if rec.Code != 200 || gotExpect != "" {
+		t.Fatalf("status=%d expect=%q", rec.Code, gotExpect)
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	unblock chan struct{}
+}
+
+func (w *deadlineRecorder) SetReadDeadline(time.Time) error {
+	select {
+	case <-w.unblock:
+	default:
+		close(w.unblock)
+	}
+	return nil
+}
+
+func TestStreamBodyGuardAbortUnblocksRead(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	guard := newStreamBodyGuard(pr)
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := guard.Read(buf)
+		readDone <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		guard.mu.Lock()
+		active := guard.active
+		guard.mu.Unlock()
+		if active == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	unblock := make(chan struct{})
+	writer := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder(), unblock: unblock}
+	go func() {
+		<-unblock
+		_ = pw.CloseWithError(io.ErrClosedPipe)
+	}()
+	start := time.Now()
+	guard.Abort(http.NewResponseController(writer))
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Abort took too long: %v", elapsed)
+	}
+	select {
+	case err := <-readDone:
+		if err == nil {
+			t.Fatal("expected error from aborted read")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked read did not return after Abort")
+	}
+	if _, err := guard.Read(make([]byte, 4)); err == nil {
+		t.Fatal("expected subsequent read to fail after abort")
 	}
 }

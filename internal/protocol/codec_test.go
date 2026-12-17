@@ -436,3 +436,83 @@ func TestBuildReconstructedBodyChunkBoundariesAndStreamingBase64(t *testing.T) {
 		}
 	}
 }
+
+func TestHeaderOnlyDedupExcludedFromBodyChunks(t *testing.T) {
+	meta := RelayMeta{
+		Method:  "POST",
+		Target:  "https://example.test/v1/usage",
+		Headers: map[string][]string{"Authorization": {"Bearer header-only-test"}},
+	}
+	first, err := PreparePayload(meta, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sent1, st1, err := EncodeFrameV2(first, EncodeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent1) != 1 || st1.HeaderDedupHit || st1.NewChunks != 0 || st1.ReusedChunks != 0 {
+		t.Fatalf("unexpected first header-only stats: sent=%d stats=%+v", len(sent1), st1)
+	}
+
+	known := NewKnownSet(16)
+	for _, h := range sent1 {
+		known.Mark(h)
+	}
+	second, err := PreparePayload(meta, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame2, sent2, st2, err := EncodeFrameV2(second, EncodeOptions{Known: known})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frame2) == 0 || len(sent2) != 0 {
+		t.Fatalf("unexpected second header-only frame: frame=%d sent=%d", len(frame2), len(sent2))
+	}
+	if !st2.HeaderDedupHit || st2.NewChunks != 0 || st2.ReusedChunks != 0 {
+		t.Fatalf("header-only dedup must not count as body chunks: %+v", st2)
+	}
+}
+
+func TestHeaderAndBodyHashOverlapCountsBodyChunk(t *testing.T) {
+	meta := RelayMeta{
+		Method:  "POST",
+		Target:  "https://example.test/v1/usage",
+		Headers: map[string][]string{"Authorization": {"Bearer overlap-test"}},
+	}
+	headerJSON, err := json.Marshal(meta.Headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := PreparePayload(meta, headerJSON, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.TextRecipe) != 1 || first.HeaderHash != first.TextRecipe[0] {
+		t.Fatalf("test setup must overlap header and body hash: header=%x recipe=%x", first.HeaderHash, first.TextRecipe)
+	}
+	_, sent1, st1, err := EncodeFrameV2(first, EncodeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent1) != 1 || st1.HeaderDedupHit || st1.NewChunks != 1 || st1.ReusedChunks != 0 {
+		t.Fatalf("unexpected overlap first stats: sent=%d stats=%+v", len(sent1), st1)
+	}
+
+	known := NewKnownSet(16)
+	for _, h := range sent1 {
+		known.Mark(h)
+	}
+	second, err := PreparePayload(meta, headerJSON, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sent2, st2, err := EncodeFrameV2(second, EncodeOptions{Known: known})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent2) != 0 || !st2.HeaderDedupHit || st2.NewChunks != 0 || st2.ReusedChunks != 1 {
+		t.Fatalf("unexpected overlap second stats: sent=%d stats=%+v", len(sent2), st2)
+	}
+}

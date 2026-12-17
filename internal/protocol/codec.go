@@ -54,6 +54,25 @@ type EncodedStats struct {
 	HeaderDedupHit bool
 }
 
+// BodyChunkCounts returns unique request-body chunks that were sent and reused.
+func BodyChunkCounts(p *PreparedPayload, sent map[[32]byte]struct{}) (newChunks, reusedChunks int) {
+	bodyChunks := make(map[[32]byte]struct{}, len(p.BlobHashes)+len(p.TextRecipe))
+	for _, h := range p.BlobHashes {
+		bodyChunks[h] = struct{}{}
+	}
+	for _, h := range p.TextRecipe {
+		bodyChunks[h] = struct{}{}
+	}
+	for h := range bodyChunks {
+		if _, ok := sent[h]; ok {
+			newChunks++
+		} else {
+			reusedChunks++
+		}
+	}
+	return newChunks, reusedChunks
+}
+
 type PreparedPayload struct {
 	Meta         RelayMeta
 	HeaderBytes  []byte
@@ -172,7 +191,6 @@ func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, 
 
 	var sentHashes [][32]byte
 	seenSent := make(map[[32]byte]struct{})
-	reused := 0
 
 	considerHash := func(h [32]byte) bool {
 		if _, dup := seenSent[h]; dup {
@@ -180,7 +198,6 @@ func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, 
 		}
 		if forceSet != nil {
 			if _, need := forceSet[h]; !need {
-				reused++
 				return false
 			}
 			seenSent[h] = struct{}{}
@@ -188,7 +205,6 @@ func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, 
 			return true
 		}
 		if opts.Known != nil && opts.Known.Has(h) {
-			reused++
 			return false
 		}
 		seenSent[h] = struct{}{}
@@ -317,10 +333,11 @@ func EncodeFrameV2(p *PreparedPayload, opts EncodeOptions) ([]byte, [][32]byte, 
 		return nil, nil, EncodedStats{}, err
 	}
 
+	newChunks, reusedChunks := BodyChunkCounts(p, seenSent)
 	stats := EncodedStats{
 		RawBodyBytes:   p.RawBodyBytes,
-		NewChunks:      len(sentHashes),
-		ReusedChunks:   reused,
+		NewChunks:      newChunks,
+		ReusedChunks:   reusedChunks,
 		WireBytes:      frame.Len(),
 		SlimmedImgs:    p.SlimmedImgs,
 		RecipeDeltaHit: deltaFlag != 0,

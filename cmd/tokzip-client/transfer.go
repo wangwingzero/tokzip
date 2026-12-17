@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/wangwingzero/tokzip/internal/protocol"
 )
@@ -41,12 +43,81 @@ func decodeUpload(data []byte) ([]byte, error) {
 type countingReader struct {
 	source io.Reader
 	read   atomic.Int64
+	eof    atomic.Bool
 }
 
 func (counter *countingReader) Read(buffer []byte) (int, error) {
 	count, err := counter.source.Read(buffer)
 	counter.read.Add(int64(count))
+	if errors.Is(err, io.EOF) {
+		counter.eof.Store(true)
+	}
 	return count, err
+}
+
+// streamBodyGuard serializes reads from a streaming server request body and
+// lets the handler stop and wait for any in-flight Transport writeLoop read
+// before returning to net/http.
+type streamBodyGuard struct {
+	mu      sync.Mutex
+	src     io.Reader
+	aborted bool
+	active  int
+	idle    chan struct{}
+}
+
+func newStreamBodyGuard(src io.Reader) *streamBodyGuard {
+	idle := make(chan struct{})
+	close(idle)
+	return &streamBodyGuard{src: src, idle: idle}
+}
+
+func (guard *streamBodyGuard) Read(p []byte) (int, error) {
+	guard.mu.Lock()
+	if guard.aborted {
+		guard.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	if guard.active == 0 {
+		guard.idle = make(chan struct{})
+	}
+	guard.active++
+	guard.mu.Unlock()
+	n, err := guard.src.Read(p)
+	guard.mu.Lock()
+	guard.active--
+	if guard.active == 0 {
+		close(guard.idle)
+	}
+	guard.mu.Unlock()
+	return n, err
+}
+
+func (guard *streamBodyGuard) waitIdle() {
+	guard.mu.Lock()
+	idle := guard.idle
+	guard.mu.Unlock()
+	select {
+	case <-idle:
+	case <-time.After(time.Second):
+	}
+}
+
+func (guard *streamBodyGuard) Detach() {
+	guard.mu.Lock()
+	guard.aborted = true
+	guard.mu.Unlock()
+	guard.waitIdle()
+}
+
+func (guard *streamBodyGuard) Abort(controller *http.ResponseController) {
+	guard.mu.Lock()
+	guard.aborted = true
+	guard.mu.Unlock()
+	if controller != nil {
+		_ = controller.SetReadDeadline(time.Now())
+	}
+	guard.waitIdle()
 }
 
 type relayResult struct {
@@ -94,7 +165,15 @@ func postRelayWithHeal(ctx context.Context, relay *relayRuntime, prep *protocol.
 			if response.StatusCode == http.StatusPreconditionRequired {
 				relay.known.ForgetAll()
 				relay.knownRecipes.Clear()
+				stats.WireBytes = result.stats.WireBytes
+				result.stats = stats
+				return result, nil
 			}
+			stats.NewChunks, stats.ReusedChunks = protocol.BodyChunkCounts(prep, sent)
+			_, headerSent := sent[prep.HeaderHash]
+			stats.HeaderDedupHit = !headerSent
+			stats.WireBytes = result.stats.WireBytes
+			result.stats = stats
 			if response.StatusCode >= 400 {
 				return result, nil
 			}
@@ -104,12 +183,6 @@ func postRelayWithHeal(ctx context.Context, relay *relayRuntime, prep *protocol.
 			if len(prep.TextRecipe) >= protocol.MinDeltaPrefix {
 				relay.knownRecipes.Put(prep.TextRecipeID, prep.TextRecipe)
 			}
-			_, headerSent := sent[prep.HeaderHash]
-			stats.NewChunks = len(sent)
-			stats.ReusedChunks = len(prep.AllChunks) - len(sent)
-			stats.HeaderDedupHit = !headerSent
-			stats.WireBytes = result.stats.WireBytes
-			result.stats = stats
 			return result, nil
 		}
 		var missing protocol.MissingResp
@@ -123,7 +196,11 @@ func postRelayWithHeal(ctx context.Context, relay *relayRuntime, prep *protocol.
 			relay.knownRecipes.Clear()
 		}
 		if attempt == 1 || missing.BaseMissing {
-			options = protocol.EncodeOptions{DisableDelta: true}
+			options = protocol.EncodeOptions{
+				Known:        relay.known,
+				KnownRecipes: relay.knownRecipes,
+				DisableDelta: true,
+			}
 		} else {
 			options.ForcedMissing = missing.Missing
 		}

@@ -984,11 +984,41 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	}
 	body := io.Reader(r.Body)
 	length := r.ContentLength
+	buffered := false
 	direct := func(via string, sent int) {
-		a.forwardDirect(w, r, targetHost, body, length, t0, via, effMode, sent)
+		a.forwardDirect(w, r, targetHost, body, length, buffered, t0, via, effMode, sent)
+	}
+	// Buffer bodies up to maxRequestBytes synchronously before any early direct
+	// path so the server request body reaches EOF before the handler returns.
+	// Passing raw r.Body into an async http.Transport writeLoop can race with
+	// net/http finishRequest()/keep-alive reads and panic with
+	// "invalid concurrent Body.Read call" when upstream fails or replies early.
+	directEarly := func(via string) {
+		if length > maxRequestBytes {
+			direct(via, 0)
+			return
+		}
+		data, err := readForRelay(r.Body, length)
+		if err != nil {
+			w.Header().Set("Connection", "close")
+			r.Close = true
+			http.Error(w, "read request body error", http.StatusBadRequest)
+			return
+		}
+		if len(data) > maxRequestBytes {
+			body = io.MultiReader(bytes.NewReader(data), r.Body)
+			length = -1
+			buffered = false
+			direct(via, 0)
+			return
+		}
+		body = bytes.NewReader(data)
+		length = int64(len(data))
+		buffered = true
+		direct(via, 0)
 	}
 	if effMode == netdetect.ModeBypass || relay == nil || time.Now().UnixNano() < relay.circuitUntil.Load() {
-		direct("direct-bypass", 0)
+		directEarly("direct-bypass")
 		return
 	}
 	if length > maxRequestBytes {
@@ -998,21 +1028,25 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	encodings := r.Header.Values("Content-Encoding")
 	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 	if len(encodings) > 1 || (encoding != "" && encoding != "gzip" && encoding != "identity") {
-		direct("direct-encoding", 0)
+		directEarly("direct-encoding")
 		return
 	}
 	wireInBody, err := readForRelay(body, length)
 	if err != nil {
+		w.Header().Set("Connection", "close")
+		r.Close = true
 		http.Error(w, "read request body error", http.StatusBadRequest)
 		return
 	}
 	if len(wireInBody) > maxRequestBytes {
 		body = io.MultiReader(bytes.NewReader(wireInBody), body)
+		buffered = false
 		direct("direct-oversize", 0)
 		return
 	}
 	body = bytes.NewReader(wireInBody)
 	length = int64(len(wireInBody))
+	buffered = true
 	if effMode == netdetect.ModeBroadbandDedup && len(wireInBody) < a.cfg.BroadbandMinBytes {
 		a.directSmallReqs.Add(1)
 		direct("direct-small", 0)
@@ -1088,7 +1122,7 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	}
 	a.totalRawBytes.Add(int64(len(wireInBody)))
 	a.totalWireBytes.Add(int64(totalWireSent))
-	if finalStats.ReusedChunks > 0 {
+	if len(wireInBody) > 0 && finalStats.ReusedChunks > 0 && totalWireSent < len(wireInBody) {
 		a.warmReqs.Add(1)
 		a.warmRawBytes.Add(int64(len(wireInBody)))
 		a.warmWireBytes.Add(int64(totalWireSent))
@@ -1147,15 +1181,32 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	a.finishStream(stream)
 }
 
-func (a *ClientApp) forwardDirect(w http.ResponseWriter, r *http.Request, targetHost string, body io.Reader, length int64, t0 time.Time, via string, effMode netdetect.Mode, relayBytes int) {
+func (a *ClientApp) forwardDirect(w http.ResponseWriter, r *http.Request, targetHost string, body io.Reader, length int64, buffered bool, t0 time.Time, via string, effMode netdetect.Mode, relayBytes int) {
 	outURL := *r.URL
 	outURL.Scheme = "https"
 	outURL.Host = targetHost
 	upload := &countingReader{source: body}
+	var guard *streamBodyGuard
 	var bodyReader io.Reader = upload
 	if length == 0 {
 		bodyReader = nil
 	} else {
+		if !buffered {
+			guard = newStreamBodyGuard(body)
+			upload = &countingReader{source: guard}
+			bodyReader = upload
+			w.Header().Set("Connection", "close")
+			r.Close = true
+			defer func() {
+				if upload.eof.Load() || (length > 0 && upload.read.Load() >= length) {
+					guard.Detach()
+				} else {
+					guard.Abort(http.NewResponseController(w))
+				}
+			}()
+		} else {
+			bodyReader = upload
+		}
 		_ = http.NewResponseController(w).EnableFullDuplex()
 	}
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bodyReader)
@@ -1165,7 +1216,7 @@ func (a *ClientApp) forwardDirect(w http.ResponseWriter, r *http.Request, target
 	}
 	for k, vv := range r.Header {
 		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Proxy-Connection") ||
-			strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") {
+			strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Expect") {
 			continue
 		}
 		for _, v := range vv {

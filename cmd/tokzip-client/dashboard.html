@@ -493,20 +493,20 @@
     </div>
 
     <div class="card">
-      <div class="card-title"><span>热缓存对比</span><span id="warmCountTag" class="mono">0 次命中</span></div>
+      <div class="card-title"><span>正文热缓存对比</span><span id="warmCountTag" class="mono">0 次正文命中</span></div>
       <div class="card-main cyan"><span id="warmPctVal">—</span><span id="overallVsVal" class="sub-big">总 0.0%</span></div>
       <div class="mini-bars">
-        <div class="bar-row"><span class="lbl">热命中</span><div class="bar-track"><div id="warmBar" class="bar-fill green" style="width:0%"></div></div><span id="warmBarTxt">—</span></div>
+        <div class="bar-row"><span class="lbl">正文命中</span><div class="bar-track"><div id="warmBar" class="bar-fill green" style="width:0%"></div></div><span id="warmBarTxt">—</span></div>
         <div class="bar-row"><span class="lbl">总平均</span><div class="bar-track"><div id="totalBar" class="bar-fill" style="width:0%"></div></div><span id="totalBarTxt">0%</span></div>
       </div>
-      <div class="card-sub" id="warmBytesSub">暂无热缓存命中</div>
+      <div class="card-sub" id="warmBytesSub">暂无正文热缓存命中</div>
     </div>
 
     <div class="card">
-      <div class="card-title"><span>块命中 / Recipe差分 / 去重</span><span id="slimTag" class="mono">大图瘦身 0</span></div>
+      <div class="card-title"><span>正文块命中 / Recipe差分 / Header 去重</span><span id="slimTag" class="mono">大图瘦身 0</span></div>
       <div class="card-main"><span id="chunkHitVal">0.0%</span></div>
       <div class="card-sub">
-        <div id="dedupSub">Recipe Δ: 0 | Header去重: 0</div>
+        <div id="dedupSub">Recipe Δ: 0 | Header 去重: 0</div>
         <div id="infSub">推理请求: 0 (0.0%)</div>
       </div>
     </div>
@@ -761,22 +761,29 @@
     el("rawWireSub").textContent = "原始 " + fmtBytes(raw) + " → 实传 " + fmtBytes(wire);
 
     var warmReqs = Number(d.warm_requests) || 0;
-    var hasWarmSamples = warmReqs > 0 && Number.isFinite(d.warm_saved_percent);
-    var warmPct = hasWarmSamples ? d.warm_saved_percent : 0;
     var warmRaw = Number(d.warm_raw_bytes) || 0;
     var warmWire = Number(d.warm_wire_bytes) || 0;
-    el("warmCountTag").textContent = warmReqs + " 次命中";
+    var warmPctRaw = Number(d.warm_saved_percent);
+    var hasWarmPercent = d.warm_saved_percent !== undefined && d.warm_saved_percent !== null && Number.isFinite(warmPctRaw);
+    var headerHits = Number(d.header_dedup_hits) || 0;
+    var hasWarmBytes = warmReqs > 0 && warmRaw > 0;
+    var hasWarmSamples = hasWarmBytes && hasWarmPercent;
+    var displayWarmReqs = hasWarmBytes ? warmReqs : 0;
+    var warmPct = hasWarmSamples ? warmPctRaw : 0;
+    el("warmCountTag").textContent = displayWarmReqs + " 次正文命中";
     el("warmPctVal").textContent = hasWarmSamples ? warmPct.toFixed(1) + "%" : "—";
     el("overallVsVal").textContent = hasUpload ? "总 " + savedPct.toFixed(1) + "%" : "总 —";
     el("warmBar").style.width = Math.max(0, Math.min(100, warmPct)).toFixed(1) + "%";
     el("warmBarTxt").textContent = hasWarmSamples ? warmPct.toFixed(0) + "%" : "—";
     el("totalBar").style.width = Math.max(0, Math.min(100, savedPct)).toFixed(1) + "%";
     el("totalBarTxt").textContent = hasUpload ? savedPct.toFixed(0) + "%" : "—";
-    el("warmBytesSub").textContent = warmReqs > 0 ? fmtBytes(warmRaw) + " -> " + fmtBytes(warmWire) : "暂无热缓存命中";
+    el("warmBytesSub").textContent = hasWarmBytes
+      ? fmtBytes(warmRaw) + " -> " + fmtBytes(warmWire)
+      : (headerHits > 0 ? "暂无正文热缓存命中 · Header 去重 " + headerHits + " 次" : "暂无正文热缓存命中");
 
     el("chunkHitVal").textContent = d.accelerated_requests > 0 ? (Number(d.chunk_hit_percent) || 0).toFixed(1) + "%" : "—";
     el("slimTag").textContent = "大图瘦身 " + (d.slimmed_images || 0);
-    el("dedupSub").textContent = "Recipe Δ: " + (d.recipe_delta_hits || 0) + " | Header去重: " + (d.header_dedup_hits || 0);
+    el("dedupSub").textContent = "Recipe Δ: " + (d.recipe_delta_hits || 0) + " | Header 去重: " + headerHits;
     el("infSub").textContent = "推理请求 " + (d.inference_requests || 0) + (d.inference_raw_bytes > 0 ? "（节省 " + (Number(d.inference_saved_percent) || 0).toFixed(1) + "%）" : "");
 
     var dRaw = Number(d.downlink_raw_bytes) || 0;

@@ -595,12 +595,13 @@ function Format-WarmSummary {
     param([object]$Stats)
     $warmCount = Get-PropValue $Stats 'warm_requests'
     $warmPercent = Get-PropValue $Stats 'warm_saved_percent'
+    $hasRawProp = ($null -ne $Stats) -and (@($Stats.PSObject.Properties.Name) -contains 'warm_raw_bytes')
     if ($null -eq $warmCount) {
         $warmCount = 0
         $rawSum = 0.0
         $wireSum = 0.0
         foreach ($record in $script:ReqHistory) {
-            if ([int](Get-PropValue $record 'reused_chunks' 0) -gt 0) {
+            if ([int](Get-PropValue $record 'reused_chunks' 0) -gt 0 -and [double](Get-PropValue $record 'raw_bytes' 0) -gt 0) {
                 $warmCount++
                 $rawSum += [double](Get-PropValue $record 'raw_bytes' 0)
                 $wireSum += [double](Get-PropValue $record 'wire_bytes' 0)
@@ -611,11 +612,34 @@ function Format-WarmSummary {
         $wireSum = Get-PropValue $Stats 'warm_wire_bytes'
     }
     if ([int64]$warmCount -le 0) { return '--(0)' }
+    if ($rawSum -le 0 -and ($null -ne $wireSum -or $hasRawProp)) { return '--(0)' }
     if ($null -eq $warmPercent) {
         if ($rawSum -le 0 -or $null -eq $wireSum) { return "--($warmCount)" }
         $warmPercent = [math]::Max(0.0, ($rawSum - $wireSum) * 100.0 / $rawSum)
     }
     return ("均省{0:N1}%({1})" -f [double]$warmPercent, $warmCount)
+}
+
+function Format-ColdSummary {
+    $cRawSum = 0.0
+    $cWireSum = 0.0
+    $cCnt = 0
+    foreach ($hr in $script:ReqHistory) {
+        $rc = [int](Get-PropValue $hr 'reused_chunks' 0)
+        $nc = [int](Get-PropValue $hr 'new_chunks' 0)
+        $hrRaw = [double](Get-PropValue $hr 'raw_bytes' 0)
+        $hv = [string](Get-PropValue $hr 'via' '')
+        if ($rc -eq 0 -and $hrRaw -gt 0 -and ($hv -like 'relay:*' -or $nc -gt 0)) {
+            $cCnt++
+            $cRawSum += $hrRaw
+            $cWireSum += [double](Get-PropValue $hr 'wire_bytes' 0)
+        }
+    }
+    if ($cCnt -gt 0 -and $cRawSum -gt 0) {
+        $coldPct = [math]::Max(0.0, ($cRawSum - $cWireSum) * 100.0 / $cRawSum)
+        return ("首轮{0:N1}%" -f $coldPct)
+    }
+    return '首轮--'
 }
 
 function Invoke-DetachedProcess {
@@ -1148,8 +1172,9 @@ function Build-DetailRowLine {
     $reused = [int](Get-PropValue $Rec 'reused_chunks' 0)
     $newC = [int](Get-PropValue $Rec 'new_chunks' 0)
     $dHit = [bool](Get-PropValue $Rec 'recipe_delta_hit' $false)
-    $dMark = if ($dHit) { 'Δ' } else { '' }
-    $chunkTxt = if ($reused -eq 0 -and $newC -eq 0 -and (-not $dHit)) { '-' } else { "{0}/{1}{2}" -f $reused, $newC, $dMark }
+    $hHit = [bool](Get-PropValue $Rec 'header_dedup_hit' $false)
+    $dMark = if ($dHit) { 'Δ' } elseif ($hHit) { 'H' } else { '' }
+    $chunkTxt = if ($reused -eq 0 -and $newC -eq 0 -and (-not $dHit) -and (-not $hHit)) { '-' } else { "{0}/{1}{2}" -f $reused, $newC, $dMark }
     $chunkCol = Pad-DisplayRight -Text $chunkTxt -Cols 9
 
     $elMs = [int64](Get-PropValue $Rec 'elapsed_ms' 0)
@@ -1362,24 +1387,7 @@ function Render-MonitorDashboard {
 
             $warmTxt = Format-WarmSummary $st
 
-            $cRawSum = 0.0
-            $cWireSum = 0.0
-            $cCnt = 0
-            foreach ($hr in $script:ReqHistory) {
-                $rc = [int](Get-PropValue $hr 'reused_chunks' 0)
-                $nc = [int](Get-PropValue $hr 'new_chunks' 0)
-                $hv = [string](Get-PropValue $hr 'via' '')
-                if ($rc -eq 0 -and ($hv -like 'relay:*' -or $nc -gt 0)) {
-                    $cCnt++
-                    $cRawSum += [double](Get-PropValue $hr 'raw_bytes' 0)
-                    $cWireSum += [double](Get-PropValue $hr 'wire_bytes' 0)
-                }
-            }
-            $coldTxt = if ($cCnt -gt 0 -and $cRawSum -gt 0) {
-                "首轮{0:N1}%" -f (($cRawSum - $cWireSum) * 100.0 / $cRawSum)
-            } else {
-                '首轮--'
-            }
+            $coldTxt = Format-ColdSummary
             $hitPct    = [math]::Round([double](Get-PropValue $st 'chunk_hit_percent' 0), 1)
             $deltaHits = [int64](Get-PropValue $st 'recipe_delta_hits' 0)
             $hdrHits   = [int64](Get-PropValue $st 'header_dedup_hits' 0)

@@ -15,6 +15,7 @@ import (
 
 const magpieProxyReady = "Magpie 已指向本地代理"
 const magpieTimeout = 5 * time.Second
+const magpieRestoreTimeout = 12 * time.Second
 
 var errMagpieOffline = errors.New("Magpie 本地网关未响应")
 
@@ -81,8 +82,14 @@ func (bridge *magpieBridge) startTrayIfNeeded() error {
 	return bridge.launch(bridge.executable)
 }
 
+func (bridge *magpieBridge) runCommand(ctx context.Context, args ...string) ([]byte, error) {
+	commandCtx, cancel := context.WithTimeout(ctx, magpieTimeout)
+	defer cancel()
+	return bridge.run(commandCtx, args...)
+}
+
 func (bridge *magpieBridge) proxy(ctx context.Context) (string, error) {
-	data, err := bridge.run(ctx, "settings", "get", "proxy", "--json")
+	data, err := bridge.runCommand(ctx, "settings", "get", "proxy", "--json")
 	if err != nil {
 		return "", errors.New("读取 Magpie 代理失败或超时")
 	}
@@ -117,6 +124,27 @@ func (bridge *magpieBridge) release() error {
 }
 
 func (bridge *magpieBridge) sync(ready bool) (string, error) {
+	return bridge.syncContext(context.Background(), ready)
+}
+
+func (bridge *magpieBridge) restoreOnExit() (string, error) {
+	var lastStatus string
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), magpieRestoreTimeout)
+		lastStatus, lastErr = bridge.syncContext(ctx, false)
+		cancel()
+		if lastErr == nil {
+			return lastStatus, nil
+		}
+	}
+	return lastStatus, lastErr
+}
+
+func (bridge *magpieBridge) syncContext(ctx context.Context, ready bool) (string, error) {
 	const manualStatus = "已保留用户更改的 Magpie 代理"
 	if bridge.manual {
 		return manualStatus, nil
@@ -133,8 +161,6 @@ func (bridge *magpieBridge) sync(ready bool) (string, error) {
 	if !ready && !owned {
 		return "Magpie 未由本程序接管", nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), magpieTimeout)
-	defer cancel()
 	current, err := bridge.proxy(ctx)
 	if err != nil {
 		return "Magpie 代理状态未知", err
@@ -144,7 +170,7 @@ func (bridge *magpieBridge) sync(ready bool) (string, error) {
 		return manualStatus, bridge.release()
 	}
 	if !ready {
-		if _, err := bridge.run(ctx, "settings", "reset", "proxy"); err != nil {
+		if _, err := bridge.runCommand(ctx, "settings", "reset", "proxy"); err != nil {
 			return "Magpie 等待恢复", errors.New("恢复 Magpie 代理失败或超时")
 		}
 		current, err = bridge.proxy(ctx)
@@ -155,7 +181,10 @@ func (bridge *magpieBridge) sync(ready bool) (string, error) {
 			bridge.manual = true
 			return manualStatus, bridge.release()
 		}
-		return "Magpie 已恢复默认代理", bridge.release()
+		if err := bridge.release(); err != nil {
+			return "Magpie 已恢复默认代理", err
+		}
+		return "Magpie 已恢复默认代理", nil
 	}
 	if current == bridge.proxyURL {
 		return magpieProxyReady, nil
@@ -166,7 +195,7 @@ func (bridge *magpieBridge) sync(ready bool) (string, error) {
 	if err := bridge.claim(); err != nil {
 		return "Magpie 保留原设置", err
 	}
-	_, setErr := bridge.run(ctx, "settings", "set", "proxy", bridge.proxyURL)
+	_, setErr := bridge.runCommand(ctx, "settings", "set", "proxy", bridge.proxyURL)
 	current, err = bridge.proxy(ctx)
 	if err != nil {
 		return "Magpie 等待确认代理设置", err

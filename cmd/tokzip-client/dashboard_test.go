@@ -106,7 +106,8 @@ async function hide(hidden) {
 }
 const stats = {mode: {override: 'auto'}, effective_mode: 'broadband-dedup', image_slim_enabled: true,
   started_at: '2026-12-14T10:00:00Z', uptime_sec: 20, active_relay: 'local', total_requests: 2,
-  stream_errors: 2, uncertain_requests: 1, warm_requests: 0, warm_saved_percent: 0, recent: []};
+  stream_errors: 2, uncertain_requests: 1, warm_requests: 0, warm_raw_bytes: 0, warm_wire_bytes: 0,
+  warm_saved_percent: 0, header_dedup_hits: 0, recent: []};
 const relay = {ok: true, name: 'local', cache_bytes: 25165824, cache_chunks: 128, missing_reqs: 0, recipes_cached: 4,
   latency_ms: 32, cache_capacity_bytes: 33554432, max_inner_bytes: 10485760, downlink_gzip: false,
   reqs: 19, raw_bytes: 4096, wire_bytes: 1024};
@@ -177,8 +178,8 @@ assert.equal(get('modeSelect').value, 'auto');
 assert.equal(get('modeSelect').disabled, false);
 assert.doesNotMatch(get('actionMsg').textContent, /正在核对/);
 stats.effective_mode = 'satellite';
-stats.warm_requests = 1;
-stats.recent = [{status: 200, via: 'relay:local', error: 'stream_read'}, {status: 200, via: 'relay:local'}];
+Object.assign(stats, {warm_requests: 1, warm_raw_bytes: 100, warm_wire_bytes: 100, warm_saved_percent: 0,
+  header_dedup_hits: 0, recent: [{status: 200, via: 'relay:local', error: 'stream_read'}, {status: 200, via: 'relay:local'}]});
 get('btnRefresh').click();
 await tick();
 assert.match(get('slimModeVal').textContent, /有损已生效/);
@@ -187,9 +188,8 @@ errors.click({currentTarget: errors});
 assert.equal(get('tableCount').textContent, '1 / 2 条');
 assert.match(JSON.stringify(get('reqTbody').children), /stream_read/);
 stats.image_slim_enabled = false;
-stats.warm_requests = 0;
-stats.warm_saved_percent = 95;
-stats.recent = [];
+Object.assign(stats, {warm_requests: 0, warm_raw_bytes: 0, warm_wire_bytes: 0, warm_saved_percent: 95,
+  header_dedup_hits: 0, recent: []});
 get('btnRefresh').click();
 await tick();
 assert.match(get('slimModeVal').textContent, /关闭/);
@@ -199,6 +199,50 @@ stats.recent = [{status: 200, via: 'relay:local'}];
 get('btnRefresh').click();
 await tick();
 assert.match(JSON.stringify(get('reqTbody').children), /无匹配/);
+`)
+}
+
+func TestDashboardWarmCacheStates(test *testing.T) {
+	runDashboardScript(test, `
+await tick();
+assert.match(markup, /正文热缓存对比/);
+assert.match(markup, /0 次正文命中/);
+assert.match(markup, /正文块命中 \/ Recipe差分 \/ Header 去重/);
+
+Object.assign(stats, {
+  total_raw_bytes: 13415840, total_wire_bytes: 5924319, saved_bytes: 7491521, saved_percent: 55.840864,
+  accelerated_requests: 520, warm_requests: 492, warm_raw_bytes: 0, warm_wire_bytes: 55605,
+  warm_saved_percent: 0, header_dedup_hits: 492, recipe_delta_hits: 0
+});
+await fireTimer();
+assert.equal(get('warmCountTag').textContent, '0 次正文命中');
+assert.equal(get('warmPctVal').textContent, '—');
+assert.equal(get('warmBarTxt').textContent, '—');
+assert.equal(get('warmBytesSub').textContent, '暂无正文热缓存命中 · Header 去重 492 次');
+assert.match(get('dedupSub').textContent, /Header 去重: 492/);
+assert.equal(get('overallVsVal').textContent, '总 55.8%');
+
+Object.assign(stats, {
+  warm_requests: 2, warm_raw_bytes: 2048, warm_wire_bytes: 512, warm_saved_percent: 75,
+  header_dedup_hits: 2
+});
+await fireTimer();
+assert.equal(get('warmCountTag').textContent, '2 次正文命中');
+assert.equal(get('warmPctVal').textContent, '75.0%');
+assert.equal(get('warmBarTxt').textContent, '75%');
+assert.equal(get('warmBytesSub').textContent, '2.0 KB -> 512 B');
+assert.match(get('dedupSub').textContent, /Header 去重: 2/);
+
+Object.assign(stats, {
+  warm_requests: 0, warm_raw_bytes: 0, warm_wire_bytes: 0, warm_saved_percent: 95,
+  header_dedup_hits: 0
+});
+await fireTimer();
+assert.equal(get('warmCountTag').textContent, '0 次正文命中');
+assert.equal(get('warmPctVal').textContent, '—');
+assert.equal(get('warmBarTxt').textContent, '—');
+assert.equal(get('warmBytesSub').textContent, '暂无正文热缓存命中');
+assert.doesNotMatch(get('warmPctVal').textContent, /%/);
 `)
 }
 

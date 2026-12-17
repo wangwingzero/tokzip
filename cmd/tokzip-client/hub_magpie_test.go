@@ -274,3 +274,44 @@ func TestMagpieCommandTimeout(test *testing.T) {
 		test.Fatalf("timeout did not bound CLI execution: %v", err)
 	}
 }
+
+func TestMagpieRestoreOnExitRetriesTransientError(test *testing.T) {
+	path := filepath.Join(test.TempDir(), "owned")
+	fake := &fakeMagpie{}
+	bridge := fake.bridge(test, path)
+	requireMagpieStatus(test, bridge, true, true)
+	run := bridge.run
+	failures := 1
+	bridge.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if failures > 0 {
+			failures--
+			return nil, errors.New("transient")
+		}
+		return run(ctx, args...)
+	}
+	status, err := bridge.restoreOnExit()
+	if err != nil || fake.proxy != "" {
+		test.Fatalf("restoreOnExit = %q, %v, proxy=%q", status, err, fake.proxy)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		test.Fatalf("ownership marker not removed: %v", statErr)
+	}
+}
+
+func TestMagpieSyncContextCanceled(test *testing.T) {
+	path := filepath.Join(test.TempDir(), "owned")
+	fake := &fakeMagpie{}
+	bridge := fake.bridge(test, path)
+	run := bridge.run
+	bridge.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return run(ctx, args...)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := bridge.syncContext(ctx, true); err == nil {
+		test.Fatal("expected canceled context to fail sync")
+	}
+}
