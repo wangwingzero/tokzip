@@ -34,14 +34,14 @@ func newIntegrityClient(test *testing.T, transport roundTripFunc) *ClientApp {
 		profile:      RelayProfile{Name: "mock", RelayURL: "https://relay.invalid/v1/relay"},
 		known:        protocol.NewKnownSet(1024),
 		knownRecipes: protocol.NewRecipeCache(16, time.Hour),
-		fastClient:   client,
-		bulkClient:   client,
+		fastClients:  []*http.Client{client},
+		bulkClients:  []*http.Client{client},
 	}
 	return &ClientApp{
-		detector:     netdetect.NewDetector(override),
-		defaultRelay: relay,
-		relays:       []*relayRuntime{relay},
-		directClient: client,
+		detector:      netdetect.NewDetector(override),
+		defaultRelay:  relay,
+		relays:        []*relayRuntime{relay},
+		directClients: []*http.Client{client},
 	}
 }
 

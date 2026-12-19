@@ -31,7 +31,7 @@ func TestDashboardRelayCapabilities(test *testing.T) {
 				_, _ = io.WriteString(writer, payload)
 			}))
 			defer server.Close()
-			relay := &relayRuntime{profile: RelayProfile{RelayURL: server.URL + "/v1/relay"}, fastClient: server.Client()}
+			relay := &relayRuntime{profile: RelayProfile{RelayURL: server.URL + "/v1/relay"}, fastClients: []*http.Client{server.Client()}}
 			item := new(ClientApp).probeOneRelayHealth(test.Context(), 0, relay)
 			encoded, err := json.Marshal(item)
 			if err != nil {

@@ -197,7 +197,7 @@ func hubTestRelay(test *testing.T, transport roundTripFunc) *ClientApp {
 		test.Fatal(err)
 	}
 	app := NewClientApp(settings, nil)
-	app.defaultRelay.fastClient = &http.Client{Transport: transport}
+	app.defaultRelay.fastClients = []*http.Client{{Transport: transport}}
 	return app
 }
 

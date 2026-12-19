@@ -22,11 +22,13 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -352,12 +354,14 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	semReleased := false
+	var releaseOnce sync.Once
 	releaseSem := func() {
-		if s.reconstructSem != nil && !semReleased {
-			semReleased = true
-			<-s.reconstructSem
+		if s.reconstructSem == nil {
+			return
 		}
+		releaseOnce.Do(func() {
+			<-s.reconstructSem
+		})
 	}
 	defer releaseSem()
 
@@ -400,15 +404,36 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	s.rawBytes.Add(rawLen)
 	s.wireBytes.Add(wireLen)
 
-	var reqBody io.ReadCloser
+	var uploadBody *uploadReleaseReader
+	var reqBody io.Reader
 	if rawLen > 0 {
-		reqBody = body.NewReader()
-	}
-	outReq, err := http.NewRequestWithContext(r.Context(), meta.Method, targetURL, reqBody)
-	if err != nil {
-		if reqBody != nil {
-			_ = reqBody.Close()
+		uploadBody = &uploadReleaseReader{
+			rc:      body.NewReader(),
+			release: releaseSem,
 		}
+		reqBody = uploadBody
+	}
+	// Release handler stack reference to ReconstructedBody before RoundTrip so
+	// its segment slice can be reclaimed as soon as upload finishes (before TTFB).
+	body = nil
+
+	finishUpload := releaseSem
+	if uploadBody != nil {
+		ub := uploadBody
+		finishUpload = func() {
+			_ = ub.Close()
+		}
+	}
+	outCtx := httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				finishUpload()
+			}
+		},
+	})
+	outReq, err := http.NewRequestWithContext(outCtx, meta.Method, targetURL, reqBody)
+	if err != nil {
+		finishUpload()
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -426,11 +451,12 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	outReq.ContentLength = rawLen
 
 	resp, err := s.upstreamTr.RoundTrip(outReq)
-	// Release streaming body plan and concurrency slot before SSE streaming starts.
-	body = nil
+	// Guarantee upload reader cleanup and slot release if RoundTrip exited
+	// before upload completed (e.g. dial/TLS error, early abort, custom transport).
+	finishUpload()
+	uploadBody = nil
 	reqBody = nil
 	outReq = nil
-	releaseSem()
 	if err != nil {
 		log.Printf("[UPSTREAM-ERR] target=%s wire=%d raw=%d err=%T elapsed=%s",
 			safeTargetPath(targetURL), wireLen, rawLen, err, time.Since(t0).Round(time.Millisecond))
@@ -545,6 +571,37 @@ func (server *Server) writeRelayStream(writer http.ResponseWriter, source io.Rea
 		}
 	}
 	return rawBytes, counter.n, nil
+}
+
+type uploadReleaseReader struct {
+	rc      io.ReadCloser
+	release func()
+	once    sync.Once
+}
+
+func (r *uploadReleaseReader) finish() error {
+	var closeErr error
+	r.once.Do(func() {
+		if r.rc != nil {
+			closeErr = r.rc.Close()
+		}
+		if r.release != nil {
+			r.release()
+		}
+	})
+	return closeErr
+}
+
+func (r *uploadReleaseReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if err == io.EOF {
+		_ = r.finish()
+	}
+	return n, err
+}
+
+func (r *uploadReleaseReader) Close() error {
+	return r.finish()
 }
 
 type countingWriter struct {

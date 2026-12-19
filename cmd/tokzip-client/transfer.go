@@ -140,11 +140,16 @@ func postRelayWithHeal(ctx context.Context, relay *relayRuntime, prep *protocol.
 			result.bypass = "direct-enc-err"
 			return result, nil
 		}
-		client := relay.fastClient
-		result.lane = "fast"
+		var client *http.Client
 		if len(frame) > FastLaneMaxFrameBytes {
-			client = relay.bulkClient
+			client = relay.nextBulkClient()
 			result.lane = "bulk"
+		} else {
+			client = relay.nextFastClient()
+			result.lane = "fast"
+		}
+		if client == nil {
+			return result, errNotSubmitted
 		}
 		frameID := rand.Text()
 		response, wire, err := submitFrame(ctx, client, relay.profile, frame, frameID)

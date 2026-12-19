@@ -38,9 +38,15 @@ func newHealApp(test *testing.T, relayPost func(string, []byte) *http.Response, 
 			return response, nil
 		}
 	}
-	app.defaultRelay.fastClient.Transport = transport("fast")
-	app.defaultRelay.bulkClient.Transport = transport("bulk")
-	app.directClient.Transport = direct
+	for _, client := range app.defaultRelay.fastClients {
+		client.Transport = transport("fast")
+	}
+	for _, client := range app.defaultRelay.bulkClients {
+		client.Transport = transport("bulk")
+	}
+	for _, client := range app.directClients {
+		client.Transport = direct
+	}
 	return app
 }
 

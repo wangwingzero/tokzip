@@ -40,6 +40,9 @@ const (
 	DefaultBroadbandMinBytes = 65536
 	MaxHistoryEntries        = 200
 	DefaultStatsRecentLimit  = 10
+	DefaultRelayFastConns    = 4
+	DefaultRelayBulkConns    = 2
+	MaxRelayPoolConns        = 16
 )
 
 type RelayProfile struct {
@@ -68,6 +71,8 @@ type Config struct {
 	OverridePath      string         `json:"override_path"`
 	V2RayConfigPath   string         `json:"v2ray_config_path,omitempty"`
 	BroadbandMinBytes int            `json:"broadband_min_bytes,omitempty"`
+	RelayFastConns    int            `json:"relay_fast_conns,omitempty"`
+	RelayBulkConns    int            `json:"relay_bulk_conns,omitempty"`
 	AutoBroadband     bool           `json:"-"`
 	Relays            []RelayProfile `json:"relays,omitempty"`
 }
@@ -76,8 +81,10 @@ type relayRuntime struct {
 	profile      RelayProfile
 	known        *protocol.KnownSet
 	knownRecipes *protocol.RecipeCache
-	fastClient   *http.Client
-	bulkClient   *http.Client
+	fastClients  []*http.Client
+	bulkClients  []*http.Client
+	fastNext     atomic.Uint64
+	bulkNext     atomic.Uint64
 	circuitUntil atomic.Int64
 	viaFallback  atomic.Bool
 }
@@ -115,7 +122,8 @@ type ClientApp struct {
 	relays          []*relayRuntime
 	defaultRelay    *relayRuntime
 	slimCache       *protocol.SlimCache
-	directClient    *http.Client
+	directClients   []*http.Client
+	directNext      atomic.Uint64
 	v2rayHostMu     sync.RWMutex
 	activeProxy     string
 	v2rayLastMod    time.Time
@@ -519,11 +527,117 @@ func (relay *relayRuntime) buildClient(upstreamSOCKS5 string) *http.Client {
 	return &http.Client{Transport: tr, CheckRedirect: preserveRedirect}
 }
 
+func resolveRelayPoolSize(configured, fallback int) int {
+	if configured <= 0 {
+		return fallback
+	}
+	if configured > MaxRelayPoolConns {
+		return MaxRelayPoolConns
+	}
+	return configured
+}
+
+func pickPooledClient(clients []*http.Client, counter *atomic.Uint64) *http.Client {
+	n := len(clients)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		return clients[0]
+	}
+	return clients[(counter.Add(1)-1)%uint64(n)]
+}
+
+func (relay *relayRuntime) nextFastClient() *http.Client {
+	if relay == nil {
+		return nil
+	}
+	return pickPooledClient(relay.fastClients, &relay.fastNext)
+}
+
+func (relay *relayRuntime) nextBulkClient() *http.Client {
+	if relay == nil {
+		return nil
+	}
+	return pickPooledClient(relay.bulkClients, &relay.bulkNext)
+}
+
+func (relay *relayRuntime) closeIdleConnections() {
+	if relay == nil {
+		return
+	}
+	for _, client := range relay.fastClients {
+		if client != nil {
+			client.CloseIdleConnections()
+		}
+	}
+	for _, client := range relay.bulkClients {
+		if client != nil {
+			client.CloseIdleConnections()
+		}
+	}
+}
+
+func (relay *relayRuntime) buildClients(upstreamSOCKS5 string, count int) []*http.Client {
+	clients := make([]*http.Client, count)
+	for i := range count {
+		clients[i] = relay.buildClient(upstreamSOCKS5)
+	}
+	return clients
+}
+
+func (a *ClientApp) nextDirectClient() *http.Client {
+	if a == nil {
+		return nil
+	}
+	return pickPooledClient(a.directClients, &a.directNext)
+}
+
+func (a *ClientApp) closeIdleConnections() {
+	if a == nil {
+		return
+	}
+	for _, client := range a.directClients {
+		if client != nil {
+			client.CloseIdleConnections()
+		}
+	}
+	for _, relay := range a.relays {
+		relay.closeIdleConnections()
+	}
+}
+
+func buildDirectClient(upstreamSOCKS5 string) *http.Client {
+	directTr := &http.Transport{
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 180 * time.Second,
+		DisableCompression:    true,
+		TLSHandshakeTimeout:   20 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+	}
+	if isDirectUpstream(upstreamSOCKS5) {
+		directTr.DialContext = (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+	} else {
+		directTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return socks5.Dial(ctx, upstreamSOCKS5, addr)
+		}
+	}
+	return &http.Client{Transport: directTr, CheckRedirect: preserveRedirect}
+}
+
 func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 	cfg.UpstreamSOCKS5 = resolveUpstreamSOCKS5(cfg)
 	if cfg.BroadbandMinBytes <= 0 {
 		cfg.BroadbandMinBytes = DefaultBroadbandMinBytes
 	}
+	cfg.RelayFastConns = resolveRelayPoolSize(cfg.RelayFastConns, DefaultRelayFastConns)
+	cfg.RelayBulkConns = resolveRelayPoolSize(cfg.RelayBulkConns, DefaultRelayBulkConns)
 
 	profiles := make([]RelayProfile, 0, len(cfg.Relays)+1)
 	if len(cfg.Relays) > 0 {
@@ -554,8 +668,8 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 			known:        protocol.NewKnownSetWithTTL(131072, 4*time.Hour),
 			knownRecipes: protocol.NewRecipeCache(256, 4*time.Hour),
 		}
-		rt.fastClient = rt.buildClient(cfg.UpstreamSOCKS5)
-		rt.bulkClient = rt.buildClient(cfg.UpstreamSOCKS5)
+		rt.fastClients = rt.buildClients(cfg.UpstreamSOCKS5, cfg.RelayFastConns)
+		rt.bulkClients = rt.buildClients(cfg.UpstreamSOCKS5, cfg.RelayBulkConns)
 		app.relays = append(app.relays, rt)
 		if prof.Default && app.defaultRelay == nil {
 			app.defaultRelay = rt
@@ -565,27 +679,10 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 		app.defaultRelay = app.relays[0]
 	}
 
-	directTr := &http.Transport{
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 180 * time.Second,
-		DisableCompression:    true,
-		TLSHandshakeTimeout:   20 * time.Second,
-		ExpectContinueTimeout: 2 * time.Second,
+	app.directClients = make([]*http.Client, cfg.RelayFastConns)
+	for i := range app.directClients {
+		app.directClients[i] = buildDirectClient(cfg.UpstreamSOCKS5)
 	}
-	if isDirectUpstream(cfg.UpstreamSOCKS5) {
-		directTr.DialContext = (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext
-	} else {
-		directTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return socks5.Dial(ctx, cfg.UpstreamSOCKS5, addr)
-		}
-	}
-	app.directClient = &http.Client{Transport: directTr, CheckRedirect: preserveRedirect}
 	app.refreshV2RayHost()
 	return app
 }
@@ -672,8 +769,8 @@ func (a *ClientApp) run(ctx context.Context, ready func()) error {
 	if isDirectUpstream(a.cfg.UpstreamSOCKS5) {
 		upstreamDesc = "direct"
 	}
-	log.Printf("tokzip-client %s listening on %s (admin=%s upstream=%s relays=%d activeRelay=%q proxyHost=%q mode=%s minBytes=%d domains=%d)",
-		Version, a.cfg.ListenAddr, a.cfg.AdminAddr, upstreamDesc, len(a.relays), selName, a.activeProxyHost(), effMode, a.cfg.BroadbandMinBytes, len(a.allowedDomains.List()))
+	log.Printf("tokzip-client %s listening on %s (admin=%s upstream=%s relays=%d activeRelay=%q proxyHost=%q mode=%s minBytes=%d fastConns=%d bulkConns=%d domains=%d)",
+		Version, a.cfg.ListenAddr, a.cfg.AdminAddr, upstreamDesc, len(a.relays), selName, a.activeProxyHost(), effMode, a.cfg.BroadbandMinBytes, a.cfg.RelayFastConns, a.cfg.RelayBulkConns, len(a.allowedDomains.List()))
 
 	stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stopAccept()
@@ -695,11 +792,7 @@ func (a *ClientApp) run(ctx context.Context, ready func()) error {
 			a.handleConn(ctx, conn)
 		}(c)
 	}
-	defer a.directClient.CloseIdleConnections()
-	for _, relay := range a.relays {
-		defer relay.fastClient.CloseIdleConnections()
-		defer relay.bulkClient.CloseIdleConnections()
-	}
+	defer a.closeIdleConnections()
 	shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := adminSrv.Shutdown(shutdown); err != nil {
@@ -834,6 +927,8 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		"relay_fallback_active":   fallbackActive,
 		"auto_broadband":          a.cfg.AutoBroadband,
 		"broadband_min_bytes":     a.cfg.BroadbandMinBytes,
+		"relay_fast_conns":        a.cfg.RelayFastConns,
+		"relay_bulk_conns":        a.cfg.RelayBulkConns,
 		"relay_healthy":           cbRemaining == 0,
 		"circuit_open_rem_sec":    cbRemaining,
 		"total_requests":          a.totalReqs.Load(),
@@ -1073,12 +1168,14 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	}
 
 	prep, err := protocol.PreparePayload(meta, plainBody, slimImages, a.slimCache)
+	plainBody = nil
 	if err != nil {
 		direct("direct-prep-err", 0)
 		return
 	}
 
 	result, err := postRelayWithHeal(r.Context(), relay, prep)
+	prep = nil
 	if r.Context().Err() != nil {
 		if result.response != nil {
 			_ = result.response.Body.Close()
@@ -1097,18 +1194,24 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 			direct("fail-open", totalWireSent)
 			return
 		}
+		rawLen := len(wireInBody)
+		wireInBody = nil
+		body = nil
 		a.uncertainReqs.Add(1)
 		a.totalRawBytes.Add(length)
 		a.totalWireBytes.Add(int64(totalWireSent))
 		a.recordHistory(ReqSummary{
 			Time: time.Now().Format("15:04:05"), Path: r.URL.Path, Mode: string(effMode),
-			RawBytes: len(wireInBody), WireBytes: totalWireSent, Lane: result.lane,
+			RawBytes: rawLen, WireBytes: totalWireSent, Lane: result.lane,
 			Via: "relay:" + relay.profile.Name, Status: http.StatusBadGateway,
 			Error: "outcome-unknown", ElapsedMs: time.Since(t0).Milliseconds(),
 		})
 		http.Error(w, "relay response lost; upstream outcome unknown, request not replayed", http.StatusBadGateway)
 		return
 	}
+	rawLen := len(wireInBody)
+	wireInBody = nil
+	body = nil
 	resp, finalStats := result.response, result.stats
 	defer resp.Body.Close()
 
@@ -1120,16 +1223,16 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	if stream.err == nil && resp.StatusCode < 400 {
 		a.accelReqs.Add(1)
 	}
-	a.totalRawBytes.Add(int64(len(wireInBody)))
+	a.totalRawBytes.Add(int64(rawLen))
 	a.totalWireBytes.Add(int64(totalWireSent))
-	if len(wireInBody) > 0 && finalStats.ReusedChunks > 0 && totalWireSent < len(wireInBody) {
+	if rawLen > 0 && finalStats.ReusedChunks > 0 && totalWireSent < rawLen {
 		a.warmReqs.Add(1)
-		a.warmRawBytes.Add(int64(len(wireInBody)))
+		a.warmRawBytes.Add(int64(rawLen))
 		a.warmWireBytes.Add(int64(totalWireSent))
 	}
-	if isInferenceRequest(r.URL.Path, len(wireInBody)) {
+	if isInferenceRequest(r.URL.Path, rawLen) {
 		a.infReqs.Add(1)
-		a.infRawBytes.Add(int64(len(wireInBody)))
+		a.infRawBytes.Add(int64(rawLen))
 		a.infWireBytes.Add(int64(totalWireSent))
 	}
 	a.totalSlimImgs.Add(int64(finalStats.SlimmedImgs))
@@ -1146,10 +1249,10 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	a.downRawBytes.Add(dRaw)
 	a.downWireBytes.Add(dWire)
 
-	savedBytes := int(max0(int64(len(wireInBody) - totalWireSent)))
+	savedBytes := int(max0(int64(rawLen - totalWireSent)))
 	savedRatio := 0.0
-	if len(wireInBody) > 0 {
-		savedRatio = float64(savedBytes) * 100.0 / float64(len(wireInBody))
+	if rawLen > 0 {
+		savedRatio = float64(savedBytes) * 100.0 / float64(rawLen)
 	}
 	downSavedRatio := 0.0
 	if dRaw > 0 {
@@ -1159,7 +1262,7 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 		Time:           time.Now().Format("15:04:05"),
 		Path:           r.URL.Path,
 		Mode:           string(effMode),
-		RawBytes:       len(wireInBody),
+		RawBytes:       rawLen,
 		WireBytes:      totalWireSent,
 		SavedBytes:     savedBytes,
 		SavedRatio:     savedRatio,
@@ -1224,7 +1327,12 @@ func (a *ClientApp) forwardDirect(w http.ResponseWriter, r *http.Request, target
 		}
 	}
 	outReq.ContentLength = length
-	resp, err := a.directClient.Do(outReq)
+	directClient := a.nextDirectClient()
+	if directClient == nil {
+		http.Error(w, "direct client not initialized", http.StatusBadGateway)
+		return
+	}
+	resp, err := directClient.Do(outReq)
 	if err != nil {
 		uploaded := upload.read.Load()
 		wireBytes := uploaded + int64(relayBytes)

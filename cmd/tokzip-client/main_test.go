@@ -219,7 +219,7 @@ func TestLoopbackRelayV2StreamingAndConcurrency(t *testing.T) {
 		DirectRelay:      true,
 		OverridePath:     overrideFile,
 	}, ca)
-	app.directClient = originSrv.Client()
+	app.directClients = []*http.Client{originSrv.Client()}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -630,7 +630,7 @@ func TestBroadbandMinBytesThreshold(t *testing.T) {
 	}, ca)
 
 	baseDirectTr := originSrv.Client().Transport.(*http.Transport).Clone()
-	app.directClient = &http.Client{
+	app.directClients = []*http.Client{{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			directHits.Add(1)
 			r2 := r.Clone(r.Context())
@@ -638,7 +638,7 @@ func TestBroadbandMinBytesThreshold(t *testing.T) {
 			r2.URL.Host = strings.TrimPrefix(originSrv.URL, "https://")
 			return baseDirectTr.RoundTrip(r2)
 		}),
-	}
+	}}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -918,7 +918,7 @@ func TestWarmTtfbAndDownlinkMetrics(t *testing.T) {
 		DirectRelay:     true,
 		OverridePath:    overrideFile,
 	}, ca)
-	app.directClient = originSrv.Client()
+	app.directClients = []*http.Client{originSrv.Client()}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

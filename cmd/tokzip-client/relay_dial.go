@@ -21,7 +21,10 @@ func relayNetworkFailure(err error) bool {
 func (relay *relayRuntime) directThenSOCKS5(transport *http.Transport, upstream string) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		pinned := transport.TLSClientConfig.Clone()
-		dialer := tls.Dialer{Config: pinned}
+		dialer := tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second},
+			Config:    pinned,
+		}
 		primary, cancel := context.WithTimeout(ctx, 4*time.Second)
 		conn, err := dialer.DialContext(primary, network, address)
 		cancel()

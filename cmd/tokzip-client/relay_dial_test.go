@@ -108,8 +108,8 @@ func TestRelaySOCKS5Fallback(test *testing.T) {
 				test.Fatal(err)
 			}
 			app := NewClientApp(Config{Relays: []RelayProfile{profile}, UpstreamSOCKS5: proxy.Addr().String(), OverridePath: override}, nil)
-			client := app.defaultRelay.fastClient
-			defer client.CloseIdleConnections()
+			client := app.defaultRelay.nextFastClient()
+			defer app.closeIdleConnections()
 			ctx, cancel := context.WithTimeout(test.Context(), 5*time.Second)
 			defer cancel()
 			response, _, err := submitFrame(ctx, client, profile, []byte("one-frame"), "frame-id")

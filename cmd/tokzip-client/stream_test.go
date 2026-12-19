@@ -83,8 +83,12 @@ func TestBrokenStreamsAreNotSuccessful(test *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Header: headers, Body: io.NopCloser(reader), ContentLength: -1}, nil
 			})
-			app.directClient.Transport = transport
-			app.defaultRelay.fastClient.Transport = transport
+			for _, client := range app.directClients {
+				client.Transport = transport
+			}
+			for _, client := range app.defaultRelay.fastClients {
+				client.Transport = transport
+			}
 			if kind == "direct-read" {
 				app.defaultRelay.circuitUntil.Store(time.Now().Add(time.Minute).UnixNano())
 			}
@@ -114,7 +118,9 @@ func TestBrokenStreamsAreNotSuccessful(test *testing.T) {
 
 func TestDirectAndRelayPreserveRedirects(test *testing.T) {
 	app := NewClientApp(Config{OverridePath: filepath.Join(test.TempDir(), "unused"), UpstreamSOCKS5: "direct", RelayURL: "https://example.test/v1/relay"}, nil)
-	for _, client := range []*http.Client{app.directClient, app.defaultRelay.fastClient, app.defaultRelay.bulkClient} {
+	clients := append(append([]*http.Client{}, app.directClients...), app.defaultRelay.fastClients...)
+	clients = append(clients, app.defaultRelay.bulkClients...)
+	for _, client := range clients {
 		calls := 0
 		client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			calls++
@@ -254,7 +260,9 @@ func TestDirectEarlyPathsUnreadBodyKeepAliveNoPanic(t *testing.T) {
 				t.Fatal(err)
 			}
 			app := NewClientApp(Config{OverridePath: override, UpstreamSOCKS5: "direct", RelayURL: "https://example.test/v1/relay"}, nil)
-			app.directClient.Transport = roundTripFunc(tc.transport)
+			for _, client := range app.directClients {
+				client.Transport = roundTripFunc(tc.transport)
+			}
 			addr, logs := startTestProxyServer(t, app)
 			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: false, MaxIdleConnsPerHost: 1}}
 			defer client.CloseIdleConnections()
@@ -293,11 +301,13 @@ func TestDirectForwardStripsExpectHeader(t *testing.T) {
 	}
 	app := NewClientApp(Config{OverridePath: override, UpstreamSOCKS5: "direct", RelayURL: "https://example.test/v1/relay"}, nil)
 	var gotExpect string
-	app.directClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		gotExpect = req.Header.Get("Expect")
-		_, _ = io.Copy(io.Discard, req.Body)
-		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
-	})
+	for _, client := range app.directClients {
+		client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotExpect = req.Header.Get("Expect")
+			_, _ = io.Copy(io.Discard, req.Body)
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		})
+	}
 	req := httptest.NewRequest(http.MethodPost, "https://origin.test/v1/messages", strings.NewReader("{}"))
 	req.Header.Set("Expect", "100-continue")
 	rec := httptest.NewRecorder()

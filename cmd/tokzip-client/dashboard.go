@@ -130,7 +130,8 @@ func (a *ClientApp) probeOneRelayHealth(parentCtx context.Context, idx int, rt *
 		item.Error = sanitizeRelayErr(err, rt.profile.RelayPSK, rt.profile.RelayCertSHA256)
 		return item
 	}
-	if rt.fastClient == nil {
+	client := rt.nextFastClient()
+	if client == nil {
 		item.Error = "relay client not initialized"
 		return item
 	}
@@ -148,7 +149,7 @@ func (a *ClientApp) probeOneRelayHealth(parentCtx context.Context, idx int, rt *
 	}
 
 	t0 := time.Now()
-	resp, err := rt.fastClient.Do(req)
+	resp, err := client.Do(req)
 	item.LatencyMs = max0(time.Since(t0).Milliseconds())
 	if err != nil {
 		item.Error = sanitizeRelayErr(err, rt.profile.RelayPSK, rt.profile.RelayCertSHA256)
