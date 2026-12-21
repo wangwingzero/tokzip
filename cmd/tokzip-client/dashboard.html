@@ -720,7 +720,9 @@
     var effMode = d.effective_mode || modeObj.effective_mode || "-";
     var ov = modeObj.override || "auto";
     el("modeVal").textContent = effMode + " (" + ov + ")";
-    var slimActive = d.image_slim_enabled === true && effMode === "satellite";
+    var slimActive = typeof d.image_slim_active === "boolean"
+      ? d.image_slim_active
+      : (d.image_slim_enabled === true && (effMode === "satellite" || (effMode === "broadband-dedup" && d.image_slim_broadband === true)));
     el("slimModeBadge").className = slimActive ? "badge warn" : "badge";
     el("slimModeVal").textContent = typeof d.image_slim_enabled !== "boolean" ? "未知" :
       !d.image_slim_enabled ? "已关闭" : slimActive ? "有损已生效" : "有损已配置，当前未生效";

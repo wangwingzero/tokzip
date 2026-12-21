@@ -36,13 +36,15 @@ import (
 var Version = "dev"
 
 const (
-	FastLaneMaxFrameBytes    = 32 * 1024
-	DefaultBroadbandMinBytes = 65536
-	MaxHistoryEntries        = 200
-	DefaultStatsRecentLimit  = 10
-	DefaultRelayFastConns    = 4
-	DefaultRelayBulkConns    = 2
-	MaxRelayPoolConns        = 16
+	FastLaneMaxFrameBytes        = 32 * 1024
+	DefaultBroadbandMinBytes     = 65536
+	MaxHistoryEntries            = 200
+	DefaultStatsRecentLimit      = 10
+	DefaultRelayFastConns        = 4
+	DefaultRelayBulkConns        = 2
+	MaxRelayPoolConns            = 16
+	RelayCircuitFailureThreshold = 3
+	RelayCircuitOpenDuration     = 15 * time.Second
 )
 
 type RelayProfile struct {
@@ -58,35 +60,78 @@ type RelayProfile struct {
 }
 
 type Config struct {
-	ListenAddr        string         `json:"listen_addr"`
-	AdminAddr         string         `json:"admin_addr"`
-	UpstreamSOCKS5    string         `json:"upstream_socks5"`
-	RelayURL          string         `json:"relay_url"`
-	RelayPSK          string         `json:"relay_psk"`
-	RelayCertSHA256   string         `json:"relay_cert_sha256"`
-	TargetDomains     []string       `json:"target_domains,omitempty"`
-	CertDir           string         `json:"cert_dir,omitempty"`
-	ImageSlimEnabled  bool           `json:"image_slim_enabled"`
-	DirectRelay       bool           `json:"direct_relay"`
-	OverridePath      string         `json:"override_path"`
-	V2RayConfigPath   string         `json:"v2ray_config_path,omitempty"`
-	BroadbandMinBytes int            `json:"broadband_min_bytes,omitempty"`
-	RelayFastConns    int            `json:"relay_fast_conns,omitempty"`
-	RelayBulkConns    int            `json:"relay_bulk_conns,omitempty"`
-	AutoBroadband     bool           `json:"-"`
-	Relays            []RelayProfile `json:"relays,omitempty"`
+	ListenAddr         string         `json:"listen_addr"`
+	AdminAddr          string         `json:"admin_addr"`
+	UpstreamSOCKS5     string         `json:"upstream_socks5"`
+	RelayURL           string         `json:"relay_url"`
+	RelayPSK           string         `json:"relay_psk"`
+	RelayCertSHA256    string         `json:"relay_cert_sha256"`
+	TargetDomains      []string       `json:"target_domains,omitempty"`
+	CertDir            string         `json:"cert_dir,omitempty"`
+	ImageSlimEnabled   bool           `json:"image_slim_enabled"`
+	ImageSlimBroadband bool           `json:"image_slim_broadband,omitempty"`
+	DirectRelay        bool           `json:"direct_relay"`
+	OverridePath       string         `json:"override_path"`
+	V2RayConfigPath    string         `json:"v2ray_config_path,omitempty"`
+	BroadbandMinBytes  int            `json:"broadband_min_bytes,omitempty"`
+	RelayFastConns     int            `json:"relay_fast_conns,omitempty"`
+	RelayBulkConns     int            `json:"relay_bulk_conns,omitempty"`
+	AutoBroadband      bool           `json:"-"`
+	Relays             []RelayProfile `json:"relays,omitempty"`
 }
 
 type relayRuntime struct {
-	profile      RelayProfile
-	known        *protocol.KnownSet
-	knownRecipes *protocol.RecipeCache
-	fastClients  []*http.Client
-	bulkClients  []*http.Client
-	fastNext     atomic.Uint64
-	bulkNext     atomic.Uint64
-	circuitUntil atomic.Int64
-	viaFallback  atomic.Bool
+	profile        RelayProfile
+	known          *protocol.KnownSet
+	knownRecipes   *protocol.RecipeCache
+	fastClients    []*http.Client
+	bulkClients    []*http.Client
+	fastNext       atomic.Uint64
+	bulkNext       atomic.Uint64
+	consecFailures atomic.Int32
+	circuitUntil   atomic.Int64
+	viaFallback    atomic.Bool
+}
+
+func (relay *relayRuntime) isCircuitOpen(now time.Time) bool {
+	if relay == nil {
+		return true
+	}
+	until := relay.circuitUntil.Load()
+	return until > 0 && now.UnixNano() < until
+}
+
+func (relay *relayRuntime) recordSuccess() {
+	if relay == nil {
+		return
+	}
+	relay.consecFailures.Store(0)
+}
+
+func (relay *relayRuntime) recordConnectFailure(now time.Time) bool {
+	if relay == nil {
+		return false
+	}
+	for {
+		cur := relay.consecFailures.Load()
+		next := cur + 1
+		if next >= RelayCircuitFailureThreshold {
+			if relay.consecFailures.CompareAndSwap(cur, 0) {
+				until := now.Add(RelayCircuitOpenDuration).UnixNano()
+				for {
+					old := relay.circuitUntil.Load()
+					if until <= old || relay.circuitUntil.CompareAndSwap(old, until) {
+						break
+					}
+				}
+				return true
+			}
+			continue
+		}
+		if relay.consecFailures.CompareAndSwap(cur, next) {
+			return false
+		}
+	}
 }
 
 type ReqSummary struct {
@@ -832,15 +877,57 @@ func (a *ClientApp) handleStats(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(a.statsSnapshot(limit))
 }
 
+func (a *ClientApp) imageSlimActiveForMode(effMode netdetect.Mode) bool {
+	if !a.cfg.ImageSlimEnabled {
+		return false
+	}
+	return effMode == netdetect.ModeSatellite || (effMode == netdetect.ModeBroadbandDedup && a.cfg.ImageSlimBroadband)
+}
+
+func (a *ClientApp) fallbackRelayFor(primary *relayRuntime, effMode netdetect.Mode, now time.Time) *relayRuntime {
+	fb := a.defaultRelay
+	if fb == nil || fb == primary || !fb.profile.Default || fb.isCircuitOpen(now) {
+		return nil
+	}
+	if effMode == netdetect.ModeBroadbandDedup && !fb.profile.BroadbandDedup {
+		return nil
+	}
+	return fb
+}
+
+func (a *ClientApp) resolveOperationalRelay(effMode netdetect.Mode, primary *relayRuntime, now time.Time) (*relayRuntime, bool) {
+	if primary == nil {
+		return nil, false
+	}
+	if !primary.isCircuitOpen(now) {
+		return primary, false
+	}
+	if fb := a.fallbackRelayFor(primary, effMode, now); fb != nil {
+		return fb, true
+	}
+	return nil, false
+}
+
 func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 	st := a.detector.Status()
 	effMode, selRelay := a.selectRoute(st)
+	now := time.Now()
+	opRelay, usedFallback := a.resolveOperationalRelay(effMode, selRelay, now)
 	proxyHost := a.activeProxyHost()
 	activeRelayName := ""
 	relayDial := ""
 	var fallbackEnabled, fallbackActive bool
 	cbRemaining := int64(0)
-	if selRelay != nil {
+	if opRelay != nil {
+		activeRelayName = opRelay.profile.Name
+		relayDial = "socks5"
+		if opRelay.profile.dialsDirect(a.cfg.UpstreamSOCKS5) {
+			relayDial = "direct"
+		}
+		fallbackEnabled = opRelay.profile.allowsFallback(a.cfg.UpstreamSOCKS5)
+		fallbackActive = fallbackEnabled && opRelay.viaFallback.Load()
+		cbRemaining = 0
+	} else if selRelay != nil {
 		activeRelayName = selRelay.profile.Name
 		relayDial = "socks5"
 		if selRelay.profile.dialsDirect(a.cfg.UpstreamSOCKS5) {
@@ -848,7 +935,7 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		}
 		fallbackEnabled = selRelay.profile.allowsFallback(a.cfg.UpstreamSOCKS5)
 		fallbackActive = fallbackEnabled && selRelay.viaFallback.Load()
-		if rem := time.Until(time.Unix(0, selRelay.circuitUntil.Load())); rem > 0 {
+		if rem := time.Unix(0, selRelay.circuitUntil.Load()).Sub(now); rem > 0 {
 			cbRemaining = int64(rem.Seconds())
 		}
 	}
@@ -929,8 +1016,9 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		"broadband_min_bytes":     a.cfg.BroadbandMinBytes,
 		"relay_fast_conns":        a.cfg.RelayFastConns,
 		"relay_bulk_conns":        a.cfg.RelayBulkConns,
-		"relay_healthy":           cbRemaining == 0,
+		"relay_healthy":           cbRemaining == 0 && (opRelay != nil || selRelay == nil),
 		"circuit_open_rem_sec":    cbRemaining,
+		"circuit_failover_active": usedFallback,
 		"total_requests":          a.totalReqs.Load(),
 		"accelerated_requests":    a.accelReqs.Load(),
 		"direct_small_requests":   a.directSmallReqs.Load(),
@@ -950,6 +1038,8 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		"stream_errors":           a.streamErrors.Load(),
 		"uncertain_requests":      a.uncertainReqs.Load(),
 		"image_slim_enabled":      a.cfg.ImageSlimEnabled,
+		"image_slim_broadband":    a.cfg.ImageSlimBroadband,
+		"image_slim_active":       a.imageSlimActiveForMode(effMode),
 		"passthrough_conns":       a.passthroughCnt.Load(),
 		"passthrough_up_bytes":    a.passthroughUp.Load(),
 		"passthrough_down_bytes":  a.passthroughDown.Load(),
@@ -1027,9 +1117,9 @@ func (a *ClientApp) handleConn(ctx context.Context, c net.Conn) {
 	}
 
 	effMode, relay := a.selectRoute(a.detector.Status())
-	relayUp := relay != nil && time.Now().UnixNano() >= relay.circuitUntil.Load()
+	opRelay, _ := a.resolveOperationalRelay(effMode, relay, time.Now())
 
-	if targetPort != 443 || a.ca == nil || !a.allowedDomains.Allows(targetHost) || effMode == netdetect.ModeBypass || !relayUp {
+	if targetPort != 443 || a.ca == nil || !a.allowedDomains.Allows(targetHost) || effMode == netdetect.ModeBypass || opRelay == nil {
 		a.passthrough(ctx, c, br, peekedPrefix, target)
 		return
 	}
@@ -1073,7 +1163,8 @@ func (a *ClientApp) handleConn(ctx context.Context, c net.Conn) {
 func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request, targetHost string) {
 	t0 := time.Now()
 	a.totalReqs.Add(1)
-	effMode, relay := a.selectRoute(a.detector.Status())
+	effMode, primaryRelay := a.selectRoute(a.detector.Status())
+	relay, _ := a.resolveOperationalRelay(effMode, primaryRelay, time.Now())
 	if r.Body == nil {
 		r.Body = http.NoBody
 	}
@@ -1112,7 +1203,7 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 		buffered = true
 		direct(via, 0)
 	}
-	if effMode == netdetect.ModeBypass || relay == nil || time.Now().UnixNano() < relay.circuitUntil.Load() {
+	if effMode == netdetect.ModeBypass || relay == nil {
 		directEarly("direct-bypass")
 		return
 	}
@@ -1156,7 +1247,7 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	slimImages := (effMode == netdetect.ModeSatellite) && a.cfg.ImageSlimEnabled
+	slimImages := a.imageSlimActiveForMode(effMode)
 	outURL := *r.URL
 	outURL.Scheme = "https"
 	outURL.Host = targetHost
@@ -1175,25 +1266,59 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	}
 
 	result, err := postRelayWithHeal(r.Context(), relay, prep)
-	prep = nil
 	if r.Context().Err() != nil {
+		prep = nil
 		if result.response != nil {
 			_ = result.response.Body.Close()
 		}
 		return
 	}
 	totalWireSent := result.stats.WireBytes
-	if result.bypass != "" {
-		direct(result.bypass, totalWireSent)
-		return
-	}
-	if err != nil {
-		relay.circuitUntil.Store(time.Now().Add(30 * time.Second).UnixNano())
-		if errors.Is(err, errNotSubmitted) {
+	if err != nil && errors.Is(err, errNotSubmitted) {
+		relay.recordConnectFailure(time.Now())
+		if fb := a.fallbackRelayFor(relay, effMode, time.Now()); fb != nil {
+			fbRes, fbErr := postRelayWithHeal(r.Context(), fb, prep)
+			prep = nil
+			if r.Context().Err() != nil {
+				if fbRes.response != nil {
+					_ = fbRes.response.Body.Close()
+				}
+				return
+			}
+			totalWireSent += fbRes.stats.WireBytes
+			if fbErr == nil {
+				relay = fb
+				result = fbRes
+				result.stats.WireBytes = totalWireSent
+				err = nil
+				fb.recordSuccess()
+			} else if errors.Is(fbErr, errNotSubmitted) {
+				fb.recordConnectFailure(time.Now())
+				a.failOpenReqs.Add(1)
+				direct("fail-open", totalWireSent)
+				return
+			} else {
+				relay = fb
+				result = fbRes
+				result.stats.WireBytes = totalWireSent
+				err = fbErr
+			}
+		} else {
+			prep = nil
 			a.failOpenReqs.Add(1)
 			direct("fail-open", totalWireSent)
 			return
 		}
+	}
+	prep = nil
+	if err == nil {
+		relay.recordSuccess()
+		if result.bypass != "" {
+			direct(result.bypass, totalWireSent)
+			return
+		}
+	}
+	if err != nil {
 		rawLen := len(wireInBody)
 		wireInBody = nil
 		body = nil

@@ -3,17 +3,27 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/wangwingzero/tokzip/internal/netdetect"
 	"github.com/wangwingzero/tokzip/internal/protocol"
 )
 
@@ -455,5 +465,458 @@ func TestWarmStatsExcludeFrameOverhead(test *testing.T) {
 	}
 	if app.warmReqs.Load() != 0 {
 		test.Fatalf("tiny reused request with wire>=raw should not inflate warm savings: reqs=%d raw=%d wire=%d", app.warmReqs.Load(), app.warmRawBytes.Load(), app.warmWireBytes.Load())
+	}
+}
+
+func makeInlinePNGPayload(test *testing.T, w, h int) []byte {
+	test.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	noise := make([]byte, w*h*3)
+	if _, err := rand.NewChaCha8([32]byte{9}).Read(noise); err != nil {
+		test.Fatal(err)
+	}
+	idx := 0
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			base := uint8(((x / 8) + (y / 8)) % 256)
+			if y%32 < 4 && x%16 < 12 {
+				base = 20
+			}
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((int(base) + int(noise[idx]%35)) & 0xff),
+				G: uint8((int(base) + int(noise[idx+1]%35)) & 0xff),
+				B: uint8((int(base) + int(noise[idx+2]%35)) & 0xff),
+				A: 255,
+			})
+			idx += 3
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		test.Fatal(err)
+	}
+	doc := map[string]any{
+		"request": map[string]any{
+			"contents": []any{
+				map[string]any{
+					"role": "user",
+					"parts": []any{
+						map[string]any{"text": strings.Repeat("tokzip-imgslim-mode-check-", 100)},
+						map[string]any{
+							"inlineData": map[string]any{
+								"mimeType": "image/png",
+								"data":     base64.StdEncoding.EncodeToString(pngBuf.Bytes()),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(raw) < DefaultBroadbandMinBytes {
+		test.Fatalf("expected inline PNG payload >= %d bytes, got %d", DefaultBroadbandMinBytes, len(raw))
+	}
+	return raw
+}
+
+func TestImageSlimBroadbandMode(test *testing.T) {
+	payload := makeInlinePNGPayload(test, 760, 580)
+	for _, tc := range []struct {
+		name          string
+		mode          string
+		slimEnabled   bool
+		slimBroadband bool
+		wantActive    bool
+	}{
+		{"broadband enabled", "broadband-dedup", true, true, true},
+		{"broadband disabled", "broadband-dedup", true, false, false},
+		{"broadband master off", "broadband-dedup", false, true, false},
+		{"satellite ignores broadband flag off", "satellite", true, false, true},
+		{"satellite enabled", "satellite", true, true, true},
+		{"metered stays lossless", "metered", true, true, false},
+		{"satellite-lossless stays lossless", "satellite-lossless", true, true, false},
+	} {
+		test.Run(tc.name, func(test *testing.T) {
+			override := filepath.Join(test.TempDir(), "mode.override")
+			if err := os.WriteFile(override, []byte(tc.mode), 0o600); err != nil {
+				test.Fatal(err)
+			}
+			app := NewClientApp(Config{
+				OverridePath:       override,
+				UpstreamSOCKS5:     "direct",
+				RelayURL:           "https://relay.test/v1/relay",
+				ImageSlimEnabled:   tc.slimEnabled,
+				ImageSlimBroadband: tc.slimBroadband,
+			}, nil)
+			cache := protocol.NewChunkCache(8<<20, 0)
+			recipes := protocol.NewRecipeCache(16, 0)
+			var decodedLen atomic.Int64
+			tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				frame, err := io.ReadAll(req.Body)
+				if err != nil {
+					test.Fatal(err)
+				}
+				_, decoded, missing, err := protocol.DecodeAndReconstructV2(frame, cache, recipes)
+				if err != nil || missing.BaseMissing || len(missing.Missing) > 0 {
+					test.Fatalf("decode failed: err=%v missing=%+v", err, missing)
+				}
+				decodedLen.Store(int64(len(decoded)))
+				reply := httptest.NewRecorder()
+				reply.WriteString("ok")
+				return reply.Result(), nil
+			})
+			for _, c := range app.defaultRelay.fastClients {
+				c.Transport = tr
+			}
+			for _, c := range app.defaultRelay.bulkClients {
+				c.Transport = tr
+			}
+			for _, c := range app.directClients {
+				c.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					test.Fatal("unexpected direct fallback")
+					return nil, nil
+				})
+			}
+
+			snap := app.statsSnapshot(10)
+			if snap["image_slim_broadband"] != tc.slimBroadband || snap["image_slim_active"] != tc.wantActive {
+				test.Fatalf("statsSnapshot broadband=%v active=%v, want %v/%v",
+					snap["image_slim_broadband"], snap["image_slim_active"], tc.slimBroadband, tc.wantActive)
+			}
+
+			rec := httptest.NewRecorder()
+			app.handleInterceptedHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload)), "origin.test")
+			if rec.Code != http.StatusOK {
+				test.Fatalf("status=%d body=%q", rec.Code, rec.Body.String())
+			}
+			if len(app.history) != 1 {
+				test.Fatalf("history len=%d", len(app.history))
+			}
+			slimmed := app.history[0].SlimmedImgs
+			if tc.wantActive {
+				if slimmed <= 0 || decodedLen.Load() >= int64(len(payload)) {
+					test.Fatalf("expected PNG slimming active: slimmed=%d decoded=%d raw=%d", slimmed, decodedLen.Load(), len(payload))
+				}
+			} else {
+				if slimmed != 0 || decodedLen.Load() != int64(len(payload)) {
+					test.Fatalf("expected lossless PNG: slimmed=%d decoded=%d raw=%d", slimmed, decodedLen.Load(), len(payload))
+				}
+			}
+		})
+	}
+}
+
+func dialRefusedRoundTrip(errMsg string) roundTripFunc {
+	return func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.GetConn != nil {
+			trace.GetConn(req.URL.Host)
+		}
+		return nil, errors.New(errMsg)
+	}
+}
+
+func attachRelayTransport(relay *relayRuntime, tr http.RoundTripper) {
+	for _, c := range relay.fastClients {
+		c.Transport = tr
+	}
+	for _, c := range relay.bulkClients {
+		c.Transport = tr
+	}
+}
+
+func TestCircuitBreakerDistinguishesErrorsAndThreshold(test *testing.T) {
+	// 1. After-submit io.ErrUnexpectedEOF and real ResponseHeaderTimeout return 502 and never trip or increment consecFailures.
+	for _, kind := range []string{"unexpected-eof", "response-header-timeout"} {
+		test.Run(kind, func(test *testing.T) {
+			app := newHealApp(test, nil, func(req *http.Request) (*http.Response, error) {
+				test.Fatal("submitted POST must not replay direct")
+				return nil, nil
+			})
+			if kind == "unexpected-eof" {
+				tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					defer req.Body.Close()
+					if _, err := io.Copy(io.Discard, req.Body); err != nil {
+						test.Fatal(err)
+					}
+					if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.WroteRequest != nil {
+						trace.WroteRequest(httptrace.WroteRequestInfo{})
+					}
+					return nil, io.ErrUnexpectedEOF
+				})
+				attachRelayTransport(app.defaultRelay, tr)
+			} else {
+				slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					time.Sleep(150 * time.Millisecond)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer slowSrv.Close()
+				app.defaultRelay.profile.RelayURL = slowSrv.URL + "/v1/relay"
+				tr := &http.Transport{ResponseHeaderTimeout: 35 * time.Millisecond}
+				defer tr.CloseIdleConnections()
+				attachRelayTransport(app.defaultRelay, tr)
+			}
+			for i := 0; i < 4; i++ {
+				rec := httptest.NewRecorder()
+				app.handleInterceptedHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"ok":true}`)), "origin.test")
+				if rec.Code != http.StatusBadGateway {
+					test.Fatalf("attempt %d: status=%d want 502", i+1, rec.Code)
+				}
+				if app.defaultRelay.circuitUntil.Load() != 0 || app.defaultRelay.consecFailures.Load() != 0 {
+					test.Fatalf("attempt %d: %s must not trip breaker or count failure (until=%d consec=%d)",
+						i+1, kind, app.defaultRelay.circuitUntil.Load(), app.defaultRelay.consecFailures.Load())
+				}
+			}
+		})
+	}
+
+	// 2. Threshold=3 for errNotSubmitted, reset on success, ~15s open duration.
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	var directCalls atomic.Int64
+	app := newHealApp(test, nil, func(req *http.Request) (*http.Response, error) {
+		directCalls.Add(1)
+		reply := httptest.NewRecorder()
+		reply.WriteString("direct-ok")
+		return reply.Result(), nil
+	})
+	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if shouldFail.Load() {
+			return dialRefusedRoundTrip("connect refused")(req)
+		}
+		if req.Body != nil {
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+		}
+		reply := httptest.NewRecorder()
+		reply.WriteString("relay-ok")
+		return reply.Result(), nil
+	})
+	attachRelayTransport(app.defaultRelay, tr)
+
+	doReq := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.handleInterceptedHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"hi":1}`)), "origin.test")
+		return rec
+	}
+
+	for i := 1; i <= 2; i++ {
+		rec := doReq()
+		if rec.Code != http.StatusOK || rec.Body.String() != "direct-ok" {
+			test.Fatalf("fail %d: unexpected response %d %q", i, rec.Code, rec.Body.String())
+		}
+		if app.defaultRelay.circuitUntil.Load() != 0 || int(app.defaultRelay.consecFailures.Load()) != i {
+			test.Fatalf("fail %d: until=%d consec=%d want 0/%d", i, app.defaultRelay.circuitUntil.Load(), app.defaultRelay.consecFailures.Load(), i)
+		}
+	}
+
+	// Success resets consecFailures back to 0.
+	shouldFail.Store(false)
+	if rec := doReq(); rec.Code != http.StatusOK || rec.Body.String() != "relay-ok" {
+		test.Fatalf("recovery request failed: %d %q", rec.Code, rec.Body.String())
+	}
+	if app.defaultRelay.consecFailures.Load() != 0 || app.defaultRelay.circuitUntil.Load() != 0 {
+		test.Fatalf("expected reset after success, got consec=%d until=%d", app.defaultRelay.consecFailures.Load(), app.defaultRelay.circuitUntil.Load())
+	}
+
+	// 3 consecutive errNotSubmitted trip ~15s circuit breaker.
+	shouldFail.Store(true)
+	for i := 1; i <= 3; i++ {
+		rec := doReq()
+		if rec.Code != http.StatusOK || rec.Body.String() != "direct-ok" {
+			test.Fatalf("consecutive fail %d: unexpected response %d %q", i, rec.Code, rec.Body.String())
+		}
+		if i < 3 {
+			if app.defaultRelay.circuitUntil.Load() != 0 || int(app.defaultRelay.consecFailures.Load()) != i {
+				test.Fatalf("consecutive fail %d: until=%d consec=%d want 0/%d", i, app.defaultRelay.circuitUntil.Load(), app.defaultRelay.consecFailures.Load(), i)
+			}
+		} else {
+			rem := time.Until(time.Unix(0, app.defaultRelay.circuitUntil.Load()))
+			if rem <= 10*time.Second || rem > 16*time.Second {
+				test.Fatalf("expected circuit open ~15s, got %v", rem)
+			}
+			if app.defaultRelay.consecFailures.Load() != 0 {
+				test.Fatalf("expected consecFailures reset on trip, got %d", app.defaultRelay.consecFailures.Load())
+			}
+		}
+	}
+	if directCalls.Load() != 5 {
+		test.Fatalf("expected 5 fail-open direct calls, got %d", directCalls.Load())
+	}
+
+	// 3. Concurrency safety: 30 concurrent failures trigger exactly 10 trips.
+	var unit relayRuntime
+	now := time.Now()
+	var trips atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 30; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if unit.recordConnectFailure(now) {
+				trips.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if trips.Load() != 10 || unit.consecFailures.Load() != 0 {
+		test.Fatalf("concurrent trips=%d consec=%d, want 10/0", trips.Load(), unit.consecFailures.Load())
+	}
+}
+
+func TestCircuitBreakerFailoverToPublicDefaultOnly(test *testing.T) {
+	override := filepath.Join(test.TempDir(), "mode.override")
+	if err := os.WriteFile(override, []byte("auto"), 0o600); err != nil {
+		test.Fatal(err)
+	}
+	app := NewClientApp(Config{
+		OverridePath:      override,
+		UpstreamSOCKS5:    "direct",
+		BroadbandMinBytes: 1,
+		Relays: []RelayProfile{
+			{
+				Name:           "aws-sg",
+				MatchHosts:     []string{"aws.example.test"},
+				RelayURL:       "https://aws.invalid/v1/relay",
+				BroadbandDedup: true,
+				Default:        false,
+			},
+			{
+				Name:           "hk-cn2",
+				MatchHosts:     []string{"hk.example.test"},
+				RelayURL:       "https://hk.invalid/v1/relay",
+				BroadbandDedup: true,
+				Default:        true,
+			},
+		},
+	}, nil)
+	awsRelay, hkRelay := app.relays[0], app.relays[1]
+
+	var awsHits, hkHits, directHits atomic.Int64
+	var awsDown, hkDown atomic.Bool
+	awsDown.Store(true)
+	attachRelayTransport(awsRelay, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		awsHits.Add(1)
+		if awsDown.Load() {
+			return dialRefusedRoundTrip("aws unreachable")(req)
+		}
+		reply := httptest.NewRecorder()
+		reply.WriteString("via-aws")
+		return reply.Result(), nil
+	}))
+	attachRelayTransport(hkRelay, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hkHits.Add(1)
+		if hkDown.Load() {
+			return dialRefusedRoundTrip("hk unreachable")(req)
+		}
+		if req.Body != nil {
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+		}
+		reply := httptest.NewRecorder()
+		reply.WriteString("via-hk")
+		return reply.Result(), nil
+	}))
+	for _, c := range app.directClients {
+		c.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			directHits.Add(1)
+			reply := httptest.NewRecorder()
+			reply.WriteString("via-direct")
+			return reply.Result(), nil
+		})
+	}
+
+	doReq := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.handleInterceptedHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"msg":"hello"}`)), "origin.test")
+		return rec
+	}
+
+	// aws-sg (non-Default) fails -> single-request hot failover to hk-cn2 (Default + BroadbandDedup).
+	app.setActiveProxyHost("aws.example.test")
+	for i := 1; i <= 3; i++ {
+		rec := doReq()
+		if rec.Code != http.StatusOK || rec.Body.String() != "via-hk" {
+			test.Fatalf("req %d: expected seamless failover to hk-cn2, got %d %q", i, rec.Code, rec.Body.String())
+		}
+		last := app.history[len(app.history)-1]
+		if last.Via != "relay:hk-cn2" {
+			test.Fatalf("req %d: expected via=relay:hk-cn2, got %q", i, last.Via)
+		}
+	}
+	if app.failOpenReqs.Load() != 0 || directHits.Load() != 0 {
+		test.Fatalf("expected zero fail-open during hot failover: failOpen=%d direct=%d", app.failOpenReqs.Load(), directHits.Load())
+	}
+	rem := time.Until(time.Unix(0, awsRelay.circuitUntil.Load()))
+	if rem <= 10*time.Second || rem > 16*time.Second {
+		test.Fatalf("expected aws-sg circuit open ~15s, got %v", rem)
+	}
+	snap := app.statsSnapshot(10)
+	if snap["active_relay"] != "hk-cn2" || snap["relay_healthy"] != true || snap["circuit_failover_active"] != true || snap["circuit_open_rem_sec"].(int64) != 0 {
+		test.Fatalf("unexpected failover statsSnapshot: %+v", snap)
+	}
+
+	// 4th request skips open aws-sg and goes straight to hk-cn2.
+	prevAws := awsHits.Load()
+	rec4 := doReq()
+	if rec4.Code != http.StatusOK || rec4.Body.String() != "via-hk" || awsHits.Load() != prevAws {
+		test.Fatalf("req 4: expected skip aws-sg to hk-cn2, got code=%d body=%q awsHits=%d->%d", rec4.Code, rec4.Body.String(), prevAws, awsHits.Load())
+	}
+
+	// Now hk-cn2 (Default) fails and trips: must NEVER dial non-Default aws-sg!
+	awsDown.Store(false)
+	hkDown.Store(true)
+	awsBefore := awsHits.Load()
+	app.setActiveProxyHost("hk.example.test")
+	for i := 1; i <= 3; i++ {
+		rec := doReq()
+		if rec.Code != http.StatusOK || rec.Body.String() != "via-direct" {
+			test.Fatalf("hk fail %d: expected fail-open direct, got %d %q", i, rec.Code, rec.Body.String())
+		}
+	}
+	if awsHits.Load() != awsBefore {
+		test.Fatalf("hk-cn2 failure must NEVER dial non-Default aws-sg (hits %d -> %d)", awsBefore, awsHits.Load())
+	}
+	if remHK := time.Until(time.Unix(0, hkRelay.circuitUntil.Load())); remHK <= 10*time.Second || remHK > 16*time.Second {
+		test.Fatalf("expected hk-cn2 circuit open ~15s, got %v", remHK)
+	}
+	// Once hk-cn2 is circuit-open, request safely falls back to direct-bypass without dialing aws-sg.
+	recBypass := doReq()
+	if recBypass.Code != http.StatusOK || recBypass.Body.String() != "via-direct" || awsHits.Load() != awsBefore {
+		test.Fatalf("hk open: expected direct-bypass without aws-sg, got %d %q aws=%d->%d", recBypass.Code, recBypass.Body.String(), awsBefore, awsHits.Load())
+	}
+	if last := app.history[len(app.history)-1]; last.Via != "direct-bypass" {
+		test.Fatalf("expected direct-bypass when hk-cn2 circuit open, got %q", last.Via)
+	}
+	snapHK := app.statsSnapshot(10)
+	if snapHK["active_relay"] != "hk-cn2" || snapHK["relay_healthy"] != false || snapHK["circuit_failover_active"] != false || snapHK["circuit_open_rem_sec"].(int64) <= 0 {
+		test.Fatalf("unexpected hk-cn2 open statsSnapshot: %+v", snapHK)
+	}
+	if op, _ := app.resolveOperationalRelay(netdetect.ModeBroadbandDedup, hkRelay, time.Now()); op != nil {
+		test.Fatalf("expected nil operational relay when default hk-cn2 is open, got %s", op.profile.Name)
+	}
+
+	// Verify BroadbandDedup=false default relay is rejected for ModeBroadbandDedup fallback.
+	noBBApp := NewClientApp(Config{
+		OverridePath:   override,
+		UpstreamSOCKS5: "direct",
+		Relays: []RelayProfile{
+			{Name: "aws-sg", MatchHosts: []string{"aws.example.test"}, BroadbandDedup: true, Default: false},
+			{Name: "hk-sat", MatchHosts: []string{"hk.example.test"}, BroadbandDedup: false, Default: true},
+		},
+	}, nil)
+	if fb := noBBApp.fallbackRelayFor(noBBApp.relays[0], netdetect.ModeBroadbandDedup, time.Now()); fb != nil {
+		test.Fatalf("expected nil fallback in broadband-dedup when default lacks BroadbandDedup, got %s", fb.profile.Name)
+	}
+	if fb := noBBApp.fallbackRelayFor(noBBApp.relays[0], netdetect.ModeSatellite, time.Now()); fb == nil || fb.profile.Name != "hk-sat" {
+		test.Fatalf("expected hk-sat fallback in satellite mode, got %v", fb)
 	}
 }
