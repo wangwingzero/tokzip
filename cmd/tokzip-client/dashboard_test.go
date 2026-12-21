@@ -746,3 +746,39 @@ assert.doesNotMatch(get('actionMsg').textContent, /客户端或中继已变更/)
 assert.equal(get('reqCountTag').textContent, '加速 0 / 0 次');
 `)
 }
+
+func TestDashboardNodeBoundSkippedAndAutoBypass(test *testing.T) {
+	runDashboardScript(test, `
+await tick();
+health.relays = [
+  {name: 'aws-sg', ok: false, skipped: true, skip_reason: 'node-mismatch', match_hosts: ['sg.example.test'], error: ''},
+  {name: 'hk-cn2', ok: true, cache_bytes: 25165824, cache_chunks: 128, missing_reqs: 0, recipes_cached: 4, latency_ms: 145, reqs: 19, raw_bytes: 4096, wire_bytes: 1024}
+];
+stats.active_relay = 'hk-cn2';
+get('btnRefresh').click();
+await tick();
+get('btnHealth').click();
+await tick();
+const chips = get('hzRelayChips').children;
+assert.equal(chips.length, 2);
+assert.equal(chips[0].className, 'rchip skip');
+assert.match(chips[0].textContent, /aws-sg 需切对应节点/);
+assert.doesNotMatch(chips[0].textContent, /异常/);
+assert.match(chips[0].title, /sg\.example\.test/);
+assert.equal(chips[1].className, 'rchip ok');
+
+Object.assign(stats, {
+  effective_mode: 'bypass',
+  active_relay: '',
+  auto_broadband_degraded: true,
+  auto_broadband_reason: '默认中继 hk-cn2 延迟偏高 (1850ms)，已自动旁路，恢复后自动切回',
+  total_requests: 0,
+  recent: []
+});
+get('btnRefresh').click();
+await tick();
+assert.equal(get('healthMain').textContent, '已自动旁路');
+assert.match(get('healthSub2').textContent, /默认中继 hk-cn2 延迟偏高 \(1850ms\)/);
+assert.match(get('reqTbody').children[0].children[0].textContent, /默认中继 hk-cn2 延迟偏高 \(1850ms\)/);
+`)
+}

@@ -310,6 +310,7 @@
   }
   .rchip.ok { border-color: rgba(34, 197, 94, 0.4); color: #4ade80; }
   .rchip.err { border-color: rgba(239, 68, 68, 0.4); color: #f87171; }
+  .rchip.skip { border-color: rgba(148, 163, 184, 0.35); color: var(--muted); }
 
   .table-panel {
     background: var(--panel);
@@ -802,8 +803,13 @@
     var cbRem = Number(d.circuit_open_rem_sec) || 0;
     var healthMain = el("healthMain");
     if (!d.active_relay) {
-      healthMain.textContent = "未使用中继";
-      healthMain.className = "card-main";
+      if (d.auto_broadband_degraded === true) {
+        healthMain.textContent = "已自动旁路";
+        healthMain.className = "card-main amber";
+      } else {
+        healthMain.textContent = "未使用中继";
+        healthMain.className = "card-main";
+      }
     } else if (healthy) {
       healthMain.textContent = "未熔断";
       healthMain.className = "card-main green";
@@ -815,7 +821,8 @@
     el("healthSub1").textContent = "Fail-Open " + failCnt + " | 小包跳过中继 " + (d.direct_small_requests || 0);
     el("anomalySub").textContent = "流错误: " + (d.stream_errors ?? "—") + " | 结果不确定: " + (d.uncertain_requests ?? "—");
     el("anomalySub").style.color = d.stream_errors > 0 || d.uncertain_requests > 0 ? "#fbbf24" : "";
-    el("healthSub2").textContent = "RTO " + (modeObj.initial_rto_ms ? modeObj.initial_rto_ms + "ms" : "—");
+    var rtoTxt = "RTO " + (modeObj.initial_rto_ms ? modeObj.initial_rto_ms + "ms" : "—");
+    el("healthSub2").textContent = (d.auto_broadband_degraded && d.auto_broadband_reason) ? (rtoTxt + " | " + d.auto_broadband_reason) : rtoTxt;
 
     renderTable(d);
   }
@@ -830,7 +837,11 @@
   function emptyHistoryMessage(stats) {
     if (stats.total_requests > 0) return "本机已收到请求，暂无已完成的摘要。流式请求会在响应结束后显示。";
     var mode = stats.effective_mode || (stats.mode && stats.mode.effective_mode);
-    var route = mode === "bypass" ? "当前为旁路（bypass），新连接不生成 HTTP 明细。" : "";
+    var route = mode === "bypass"
+      ? ((stats.auto_broadband_degraded && stats.auto_broadband_reason)
+          ? (stats.auto_broadband_reason + "。新连接不生成 HTTP 明细。")
+          : "当前为旁路（bypass），新连接不生成 HTTP 明细。")
+      : "";
     if (stats.passthrough_conns > 0) {
       return route + "本机已透传 " + stats.passthrough_conns + " 个连接，未解密，无法生成请求明细。";
     }
@@ -1016,15 +1027,26 @@
     for (var i = 0; i < relays.length; i++) {
       var item = relays[i];
       var chip = document.createElement("span");
-      chip.className = "rchip " + (item.ok ? "ok" : "err");
-      chip.textContent = item.name + (item.ok ? " " + item.latency_ms + "ms" : " 异常");
-      chip.title = item.ok ? ("块:" + item.cache_chunks + " 占用:" + fmtBytes(item.cache_bytes) + " 428:" + item.missing_reqs) : (item.error || "探测失败");
+      var isSkipped = !item.ok && item.skipped === true;
+      var hostsTxt = Array.isArray(item.match_hosts) && item.match_hosts.length ? item.match_hosts.join(" / ") : "对应节点";
+      chip.className = "rchip " + (item.ok ? "ok" : isSkipped ? "skip" : "err");
+      chip.textContent = item.name + (item.ok ? " " + item.latency_ms + "ms" : isSkipped ? " 需切对应节点" : " 异常");
+      chip.title = item.ok
+        ? ("块:" + item.cache_chunks + " 占用:" + fmtBytes(item.cache_bytes) + " 428:" + item.missing_reqs)
+        : isSkipped
+          ? ("同机专属中继，需切至对应节点（" + hostsTxt + "）后才能检测")
+          : (item.error || "探测失败");
       chips.appendChild(chip);
       if (!primary && item.name === res.active_relay) primary = item;
     }
     if (!primary) {
       for (var j = 0; j < relays.length; j++) {
         if (relays[j].ok) { primary = relays[j]; break; }
+      }
+    }
+    if (!primary) {
+      for (var k = 0; k < relays.length; k++) {
+        if (relays[k].skipped !== true) { primary = relays[k]; break; }
       }
     }
     if (!primary) primary = relays[0];
@@ -1056,6 +1078,11 @@
       if (primary.max_inner_bytes > 0) details.push("内层上限:" + fmtBytes(primary.max_inner_bytes));
       if (typeof primary.downlink_gzip === "boolean") details.push("下行 Gzip:" + (primary.downlink_gzip ? "开" : "关"));
       el("hzMetaSub").textContent = details.join(" | ");
+    } else if (primary.skipped === true) {
+      var pHosts = Array.isArray(primary.match_hosts) && primary.match_hosts.length ? primary.match_hosts.join(" / ") : "对应节点";
+      el("hzCacheMain").textContent = "待切节点";
+      el("hzMissingTag").textContent = primary.name;
+      el("hzMetaSub").textContent = "同机专属中继，需切至对应节点（" + pHosts + "）后才能检测";
     } else {
       el("hzCacheMain").textContent = "不可达";
       el("hzMissingTag").textContent = primary.name;

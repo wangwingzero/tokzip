@@ -43,8 +43,16 @@ const (
 	DefaultRelayFastConns        = 4
 	DefaultRelayBulkConns        = 2
 	MaxRelayPoolConns            = 16
-	RelayCircuitFailureThreshold = 3
-	RelayCircuitOpenDuration     = 15 * time.Second
+	RelayCircuitFailureThreshold  = 3
+	RelayCircuitOpenDuration      = 15 * time.Second
+	AutoBroadbandDegradeLatencyMs = 1500
+	AutoBroadbandRecoverLatencyMs = 800
+	AutoBroadbandDegradeStreak    = 2
+	AutoBroadbandRecoverStreak    = 2
+	AutoBroadbandProbeInterval    = 30 * time.Second
+	AutoBroadbandProbeTimeout     = 6 * time.Second
+	AutoBroadbandDegradeTTL       = 3 * time.Minute
+	AutoBroadbandMinProbeGap      = 10 * time.Second
 )
 
 type RelayProfile struct {
@@ -56,6 +64,7 @@ type RelayProfile struct {
 	BroadbandDedup  bool     `json:"broadband_dedup"`
 	DirectRelay     bool     `json:"direct_relay,omitempty"`
 	SOCKS5Fallback  bool     `json:"socks5_fallback,omitempty"`
+	NodeBound       bool     `json:"node_bound,omitempty"`
 	Default         bool     `json:"default,omitempty"`
 }
 
@@ -158,6 +167,15 @@ type ReqSummary struct {
 	Error          string  `json:"error,omitempty"`
 }
 
+type autoBroadbandGuardState struct {
+	degraded      bool
+	badStreak     int
+	goodStreak    int
+	lastChecked   time.Time
+	lastLatencyMs int64
+	reason        string
+}
+
 type ClientApp struct {
 	cfg             Config
 	hubPaused       atomic.Bool
@@ -173,6 +191,9 @@ type ClientApp struct {
 	activeProxy     string
 	v2rayLastMod    time.Time
 	v2rayLastSize   int64
+	autoGuardMu     sync.Mutex
+	autoGuard       autoBroadbandGuardState
+	guardWakeup     chan struct{}
 	startedAt       time.Time
 	totalReqs       atomic.Int64
 	accelReqs       atomic.Int64
@@ -706,6 +727,7 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 		allowedDomains: buildAllowedDomains(cfg.TargetDomains, ca),
 		detector:       netdetect.NewDetector(cfg.OverridePath),
 		slimCache:      protocol.NewSlimCache(128 * 1024 * 1024),
+		guardWakeup:    make(chan struct{}, 1),
 		startedAt:      time.Now(),
 	}
 
@@ -774,6 +796,9 @@ func (a *ClientApp) run(ctx context.Context, ready func()) error {
 			}
 		}
 	}()
+	if a.cfg.AutoBroadband && a.defaultRelay != nil && a.defaultRelay.profile.Default && a.defaultRelay.profile.BroadbandDedup {
+		go a.runAutoBroadbandGuard(ctx, stopDet)
+	}
 
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("/stats", a.handleStats)
@@ -1005,25 +1030,35 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		statsResetAtStr = time.Unix(0, ts).Format(time.RFC3339)
 	}
 
+	var abDegraded bool
+	var abReason string
+	var abLatency int64
+	if a.isAutoBroadbandCandidate(st) {
+		abDegraded, abReason, abLatency = a.autoBroadbandSuppressed(now)
+	}
+
 	return map[string]any{
-		"version":                 2,
-		"version_str":             Version,
-		"allowed_domains":         a.allowedDomains.List(),
-		"upstream_direct":         isDirectUpstream(a.cfg.UpstreamSOCKS5),
-		"started_at":              startedAtStr,
-		"uptime_sec":              uptimeSec,
-		"stats_epoch":             a.statsEpoch.Load(),
-		"stats_reset_at":          statsResetAtStr,
-		"mode":                    st,
-		"effective_mode":          effMode,
-		"active_proxy_host":       proxyHost,
-		"proxy_detection_enabled": strings.TrimSpace(a.cfg.V2RayConfigPath) != "",
-		"active_relay":            activeRelayName,
-		"relay_dial":              relayDial,
-		"relay_fallback_enabled":  fallbackEnabled,
-		"relay_fallback_active":   fallbackActive,
-		"auto_broadband":          a.cfg.AutoBroadband,
-		"broadband_min_bytes":     a.cfg.BroadbandMinBytes,
+		"version":                   2,
+		"version_str":               Version,
+		"allowed_domains":           a.allowedDomains.List(),
+		"upstream_direct":           isDirectUpstream(a.cfg.UpstreamSOCKS5),
+		"started_at":                startedAtStr,
+		"uptime_sec":                uptimeSec,
+		"stats_epoch":               a.statsEpoch.Load(),
+		"stats_reset_at":            statsResetAtStr,
+		"mode":                      st,
+		"effective_mode":            effMode,
+		"active_proxy_host":         proxyHost,
+		"proxy_detection_enabled":   strings.TrimSpace(a.cfg.V2RayConfigPath) != "",
+		"active_relay":              activeRelayName,
+		"relay_dial":                relayDial,
+		"relay_fallback_enabled":    fallbackEnabled,
+		"relay_fallback_active":     fallbackActive,
+		"auto_broadband":            a.cfg.AutoBroadband,
+		"auto_broadband_degraded":   abDegraded,
+		"auto_broadband_reason":     abReason,
+		"auto_broadband_latency_ms": abLatency,
+		"broadband_min_bytes":       a.cfg.BroadbandMinBytes,
 		"relay_fast_conns":        a.cfg.RelayFastConns,
 		"relay_bulk_conns":        a.cfg.RelayBulkConns,
 		"relay_healthy":           cbRemaining == 0 && (opRelay != nil || selRelay == nil),
@@ -1626,6 +1661,7 @@ func (a *ClientApp) setActiveProxyHost(host string) {
 	a.v2rayHostMu.Unlock()
 	if old != norm {
 		log.Printf("[ROUTE] tokzip-client active proxy host changed: %q -> %q", old, norm)
+		a.wakeAutoBroadbandGuard()
 	}
 }
 
@@ -1657,22 +1693,160 @@ func (a *ClientApp) refreshV2RayHost() {
 	a.v2rayHostMu.Unlock()
 	if old != host {
 		log.Printf("[ROUTE] tokzip-client active proxy host updated from %s: %q -> %q", path, old, host)
+		a.wakeAutoBroadbandGuard()
 	}
 }
 
-func (a *ClientApp) matchRelayByHost(host string) *relayRuntime {
+func (relay *relayRuntime) matchesHost(host string) bool {
+	if relay == nil {
+		return false
+	}
 	norm := strings.ToLower(strings.TrimSpace(host))
 	if norm == "" {
-		return nil
+		return false
 	}
+	for _, mh := range relay.profile.MatchHosts {
+		if strings.EqualFold(strings.TrimSpace(mh), norm) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *ClientApp) matchRelayByHost(host string) *relayRuntime {
 	for _, rt := range a.relays {
-		for _, mh := range rt.profile.MatchHosts {
-			if strings.EqualFold(strings.TrimSpace(mh), norm) {
-				return rt
-			}
+		if rt.matchesHost(host) {
+			return rt
 		}
 	}
 	return nil
+}
+
+func (a *ClientApp) wakeAutoBroadbandGuard() {
+	if a.guardWakeup == nil {
+		return
+	}
+	select {
+	case a.guardWakeup <- struct{}{}:
+	default:
+	}
+}
+
+func (a *ClientApp) isAutoBroadbandCandidate(st netdetect.Status) bool {
+	return a.cfg.AutoBroadband &&
+		!a.hubPaused.Load() &&
+		strings.EqualFold(strings.TrimSpace(st.Override), "auto") &&
+		st.EffectiveMode == netdetect.ModeBypass &&
+		a.matchRelayByHost(a.activeProxyHost()) == nil &&
+		a.defaultRelay != nil &&
+		a.defaultRelay.profile.Default &&
+		a.defaultRelay.profile.BroadbandDedup
+}
+
+func (a *ClientApp) autoBroadbandSuppressed(now time.Time) (bool, string, int64) {
+	a.autoGuardMu.Lock()
+	defer a.autoGuardMu.Unlock()
+	if !a.autoGuard.degraded {
+		return false, "", a.autoGuard.lastLatencyMs
+	}
+	if !a.autoGuard.lastChecked.IsZero() && now.Sub(a.autoGuard.lastChecked) > AutoBroadbandDegradeTTL {
+		a.autoGuard.degraded = false
+		a.autoGuard.badStreak = 0
+		a.autoGuard.goodStreak = 0
+		a.autoGuard.reason = ""
+		return false, "", a.autoGuard.lastLatencyMs
+	}
+	return true, a.autoGuard.reason, a.autoGuard.lastLatencyMs
+}
+
+func (a *ClientApp) observeAutoBroadbandHealth(relay *relayRuntime, item RelayHealthItem, now time.Time) {
+	if relay == nil || item.Skipped {
+		return
+	}
+	bad := !item.OK || item.LatencyMs >= AutoBroadbandDegradeLatencyMs
+	good := item.OK && item.LatencyMs <= AutoBroadbandRecoverLatencyMs
+	var reasonText string
+	if !item.OK {
+		reasonText = fmt.Sprintf("默认中继 %s 探测异常，已自动旁路，恢复后自动切回", relay.profile.Name)
+	} else {
+		reasonText = fmt.Sprintf("默认中继 %s 延迟偏高 (%dms)，已自动旁路，恢复后自动切回", relay.profile.Name, item.LatencyMs)
+	}
+
+	a.autoGuardMu.Lock()
+	defer a.autoGuardMu.Unlock()
+	a.autoGuard.lastChecked = now
+	if item.OK {
+		a.autoGuard.lastLatencyMs = item.LatencyMs
+	} else {
+		a.autoGuard.lastLatencyMs = 0
+	}
+	switch {
+	case bad:
+		a.autoGuard.goodStreak = 0
+		a.autoGuard.badStreak++
+		if !a.autoGuard.degraded && a.autoGuard.badStreak >= AutoBroadbandDegradeStreak {
+			a.autoGuard.degraded = true
+			a.autoGuard.reason = reasonText
+			log.Printf("[AUTO-BROADBAND] %s", reasonText)
+		} else if a.autoGuard.degraded {
+			a.autoGuard.reason = reasonText
+		}
+	case good:
+		a.autoGuard.badStreak = 0
+		a.autoGuard.goodStreak++
+		if a.autoGuard.degraded && a.autoGuard.goodStreak >= AutoBroadbandRecoverStreak {
+			a.autoGuard.degraded = false
+			a.autoGuard.reason = ""
+			log.Printf("[AUTO-BROADBAND] 默认中继 %s 已恢复 (%dms)，自动切回宽带去重", relay.profile.Name, item.LatencyMs)
+		}
+	default:
+		a.autoGuard.badStreak = 0
+		a.autoGuard.goodStreak = 0
+	}
+}
+
+func (a *ClientApp) runAutoBroadbandGuard(ctx context.Context, stop <-chan struct{}) {
+	probeOnce := func() {
+		st := a.detector.Status()
+		if !a.isAutoBroadbandCandidate(st) {
+			return
+		}
+		now := time.Now()
+		a.autoGuardMu.Lock()
+		tooSoon := !a.autoGuard.lastChecked.IsZero() && now.Sub(a.autoGuard.lastChecked) < AutoBroadbandMinProbeGap
+		a.autoGuardMu.Unlock()
+		if tooSoon {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, AutoBroadbandProbeTimeout)
+		item := a.probeOneRelayHealth(probeCtx, 0, a.defaultRelay)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if a.isAutoBroadbandCandidate(a.detector.Status()) {
+			a.observeAutoBroadbandHealth(a.defaultRelay, item, time.Now())
+		}
+	}
+
+	initial := time.NewTimer(2 * time.Second)
+	defer initial.Stop()
+	ticker := time.NewTicker(AutoBroadbandProbeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		case <-initial.C:
+			probeOnce()
+		case <-ticker.C:
+			probeOnce()
+		case <-a.guardWakeup:
+			probeOnce()
+		}
+	}
 }
 
 func (a *ClientApp) selectRoute(base netdetect.Status) (netdetect.Mode, *relayRuntime) {
@@ -1710,7 +1884,9 @@ func (a *ClientApp) selectRoute(base netdetect.Status) (netdetect.Mode, *relayRu
 	}
 	if matched == nil && a.cfg.AutoBroadband && base.EffectiveMode == netdetect.ModeBypass && strings.EqualFold(strings.TrimSpace(base.Override), "auto") {
 		if relay := a.defaultRelay; relay != nil && relay.profile.Default && relay.profile.BroadbandDedup {
-			return netdetect.ModeBroadbandDedup, relay
+			if suppressed, _, _ := a.autoBroadbandSuppressed(time.Now()); !suppressed {
+				return netdetect.ModeBroadbandDedup, relay
+			}
 		}
 	}
 	return netdetect.ModeBypass, nil

@@ -335,3 +335,32 @@ assert.match(text('channels'), /HK · 中继经 SOCKS5/);
 assert.doesNotMatch(text('channels'), /备用 SOCKS5|不跟随节点切换/);
 `)
 }
+
+func TestHubUINodeBoundSkippedAndAutoBypass(test *testing.T) {
+	runHubUI(test, `
+await tick();
+profiles = [first];
+first.health.relays = [
+  {name: 'aws-sg', ok: false, skipped: true, skip_reason: 'node-mismatch', match_hosts: ['sg.example.test'], error: ''},
+  {...relay, name: 'HK', ok: true, latency_ms: 145}
+];
+await fire();
+const [skippedRow] = get('relays').children;
+assert.match(skippedRow.textContent, /需切对应节点/);
+assert.match(skippedRow.textContent, /sg\.example\.test/);
+assert.match(skippedRow.className, /muted/);
+assert.doesNotMatch(skippedRow.textContent, /检查失败|上次检查未通过/);
+assert.match(text('channels'), /有加速记录/);
+
+Object.assign(stats, {
+  effective_mode: 'bypass',
+  active_relay: '',
+  auto_broadband_degraded: true,
+  auto_broadband_reason: '默认中继 hk-cn2 延迟偏高 (1850ms)，已自动旁路，恢复后自动切回',
+  total_requests: 0,
+  recent: []
+});
+await fire();
+assert.match(find(get('channels'), 'details')[0].textContent, /默认中继 hk-cn2 延迟偏高 \(1850ms\)/);
+`)
+}

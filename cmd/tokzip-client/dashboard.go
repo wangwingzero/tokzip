@@ -31,9 +31,12 @@ type RelayHealthItem struct {
 	LatencyMs     int64  `json:"latency_ms"`
 	Error         string `json:"error"`
 
-	CacheCapacityBytes int64 `json:"cache_capacity_bytes,omitempty"`
-	MaxInnerBytes      int64 `json:"max_inner_bytes,omitempty"`
-	DownlinkGzip       *bool `json:"downlink_gzip,omitempty"`
+	CacheCapacityBytes int64    `json:"cache_capacity_bytes,omitempty"`
+	MaxInnerBytes      int64    `json:"max_inner_bytes,omitempty"`
+	DownlinkGzip       *bool    `json:"downlink_gzip,omitempty"`
+	Skipped            bool     `json:"skipped,omitempty"`
+	SkipReason         string   `json:"skip_reason,omitempty"`
+	MatchHosts         []string `json:"match_hosts,omitempty"`
 }
 
 type RelayHealthResponse struct {
@@ -94,11 +97,16 @@ func (a *ClientApp) handleRelayHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *ClientApp) relayHealth(ctx context.Context) RelayHealthResponse {
-	_, selRelay := a.selectRoute(a.detector.Status())
+	st := a.detector.Status()
+	effMode, selRelay := a.selectRoute(st)
+	opRelay, _ := a.resolveOperationalRelay(effMode, selRelay, time.Now())
 	activeRelayName := ""
-	if selRelay != nil {
+	if opRelay != nil {
+		activeRelayName = opRelay.profile.Name
+	} else if selRelay != nil {
 		activeRelayName = selRelay.profile.Name
 	}
+	activeProxy := a.activeProxyHost()
 
 	items := make([]RelayHealthItem, len(a.relays))
 	var wg sync.WaitGroup
@@ -106,10 +114,19 @@ func (a *ClientApp) relayHealth(ctx context.Context) RelayHealthResponse {
 		wg.Add(1)
 		go func(idx int, rt *relayRuntime) {
 			defer wg.Done()
-			items[idx] = a.probeOneRelayHealth(ctx, idx, rt)
+			items[idx] = a.probeOneRelayHealthWithProxy(ctx, idx, rt, activeProxy)
 		}(i, rel)
 	}
 	wg.Wait()
+
+	if ctx.Err() == nil && a.isAutoBroadbandCandidate(st) {
+		for i, rel := range a.relays {
+			if rel == a.defaultRelay {
+				a.observeAutoBroadbandHealth(a.defaultRelay, items[i], time.Now())
+				break
+			}
+		}
+	}
 
 	return RelayHealthResponse{
 		CheckedAt:   time.Now().Format(time.RFC3339),
@@ -119,11 +136,22 @@ func (a *ClientApp) relayHealth(ctx context.Context) RelayHealthResponse {
 }
 
 func (a *ClientApp) probeOneRelayHealth(parentCtx context.Context, idx int, rt *relayRuntime) RelayHealthItem {
+	return a.probeOneRelayHealthWithProxy(parentCtx, idx, rt, a.activeProxyHost())
+}
+
+func (a *ClientApp) probeOneRelayHealthWithProxy(parentCtx context.Context, idx int, rt *relayRuntime, activeProxy string) RelayHealthItem {
 	name := strings.TrimSpace(rt.profile.Name)
 	if name == "" {
 		name = fmt.Sprintf("relay-%d", idx)
 	}
 	item := RelayHealthItem{Name: name}
+
+	if rt.profile.NodeBound && len(rt.profile.MatchHosts) > 0 && activeProxy != "" && !rt.matchesHost(activeProxy) {
+		item.Skipped = true
+		item.SkipReason = "node-mismatch"
+		item.MatchHosts = append([]string(nil), rt.profile.MatchHosts...)
+		return item
+	}
 
 	hzURL, err := relayHealthURL(rt.profile.RelayURL)
 	if err != nil {

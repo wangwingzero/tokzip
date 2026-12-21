@@ -241,7 +241,7 @@ tbody tr:hover { background: var(--soft) }
     if (profile.error) return ['通道异常', 'bad'];
     if (stats.effective_mode === 'bypass') return ['当前旁路', 'warn'];
     if (stats.active_relay && stats.relay_healthy === false) return ['中继熔断', 'bad'];
-    if (stats.active_relay && profile.health?.relays?.some(relay => relay.name === stats.active_relay && relay.ok === false)) return ['中继检查失败', 'bad'];
+    if (stats.active_relay && profile.health?.relays?.some(relay => relay.name === stats.active_relay && relay.ok === false && relay.skipped !== true)) return ['中继检查失败', 'bad'];
     if (stats.accelerated_requests > 0) return ['有加速记录', 'ok'];
     if (stats.total_requests > 0) return ['暂无成功加速', 'warn'];
     if (stats.passthrough_conns > 0) return ['仅透传', 'warn'];
@@ -252,7 +252,10 @@ tbody tr:hover { background: var(--soft) }
     if (!stats) return profile.error || '正在等待客户端上报统计。';
     if (stats.total_requests > 0 && !stats.recent?.length) return '已收到请求，暂无完成摘要。流式响应结束后再查看。';
     if (stats.effective_mode === 'bypass') {
-      return '当前为旁路，新连接不生成 HTTP 明细。' + (stats.passthrough_conns > 0 ? `已透传 ${count(stats.passthrough_conns)} 个连接。` : '');
+      const base = (stats.auto_broadband_degraded && stats.auto_broadband_reason)
+        ? `${stats.auto_broadband_reason}。新连接不生成 HTTP 明细。`
+        : '当前为旁路，新连接不生成 HTTP 明细。';
+      return base + (stats.passthrough_conns > 0 ? `已透传 ${count(stats.passthrough_conns)} 个连接。` : '');
     }
     if (stats.active_relay && stats.relay_healthy === false) return `中继暂时熔断，预计 ${count(stats.circuit_open_rem_sec)} 秒后重试。`;
     if (stats.total_requests > 0) return '仅成功完成的中继请求计入加速次数。节省量按原始与实传字节之差计算。';
@@ -368,6 +371,16 @@ tbody tr:hover { background: var(--soft) }
     return health.relays.map(relay => {
       const active = profile.stats?.active_relay;
       const status = !profile.stats ? '本机状态未知' : active === relay.name ? '当前选用' : '未选用';
+      if (!relay.ok && relay.skipped === true) {
+        const hosts = Array.isArray(relay.match_hosts) && relay.match_hosts.length ? relay.match_hosts.join(' / ') : '对应节点';
+        const skippedRow = row(
+          cell('通道 / 中继', `${profile.name} / ${relay.name}`, status),
+          cell('健康检查', '需切对应节点', `切至 ${hosts} 后自动检测`),
+          cell('请求数', '—'), cell('原始 → 实传', '—'), cell('上行净节省', '—'), cell('检查时间', stamp)
+        );
+        skippedRow.className = 'muted';
+        return skippedRow;
+      }
       if (profile.stats && active !== relay.name && !relay.ok) {
         const inactive = row(cell('通道 / 中继', `${profile.name} / ${relay.name}`), cell('健康检查', '未选用 · 上次检查未通过'),
           cell('请求数', '—'), cell('原始 → 实传', '—'), cell('上行净节省', '—'), cell('检查时间', stamp));
