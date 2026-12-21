@@ -476,6 +476,7 @@
       </div>
       <button id="btnPause" type="button">暂停刷新</button>
       <button id="btnRefresh" type="button">手动刷新</button>
+      <button id="btnResetStats" type="button" disabled>清零本机统计</button>
       <button id="btnHealth" type="button" class="primary" disabled>立即体检中继</button>
       <span id="actionMsg" class="toast" role="status"></span>
     </div>
@@ -705,8 +706,10 @@
   function updateControls() {
     var blocked = !online || paused || document.hidden || Boolean(verifyingMode || (pending && pending.action));
     el("modeSelect").disabled = blocked;
+    el("btnResetStats").disabled = blocked;
     el("btnHealth").disabled = blocked || Boolean(healthTask);
     el("btnRefresh").disabled = Boolean(pending);
+    el("btnResetStats").textContent = pending && pending.action === "reset" ? "正在清零…" : "清零本机统计";
     el("btnHealth").textContent = healthTask || (pending && pending.action === "health") ? "正在体检…" : "立即体检中继";
     el("livePill").className = "live-pill" + (!online ? " offline" : paused ? " paused" : "");
     el("liveText").textContent = !online ? (!latestStats && pending ? "连接中" : "离线") : paused ? "已暂停" : "实时 2s";
@@ -1061,9 +1064,16 @@
   }
 
   function contextChanged(previous, current) {
-    return previous && (previous.started_at !== current.started_at ||
-      previous.instance_id !== current.instance_id || current.uptime_sec < previous.uptime_sec ||
-      current.total_requests < previous.total_requests);
+    if (!previous) return false;
+    if (previous.started_at !== current.started_at ||
+      previous.instance_id !== current.instance_id ||
+      current.uptime_sec < previous.uptime_sec) {
+      return true;
+    }
+    var prevEpoch = Number(previous.stats_epoch) || 0;
+    var currEpoch = Number(current.stats_epoch) || 0;
+    var epochAdvanced = Number.isFinite(current.stats_epoch) && currEpoch > prevEpoch;
+    return !epochAdvanced && current.total_requests < previous.total_requests;
   }
 
   async function readJSON(task, path, timeout, method) {
@@ -1148,6 +1158,13 @@
         verifyingMode = task.mode;
         setActionMsg("切换模式中...");
         await readJSON(task, "/mode?set=" + encodeURIComponent(task.mode), 10000, "POST");
+      } else if (task.action === "reset") {
+        task.stage = "reset";
+        setActionMsg("正在清零本机统计...");
+        var resetStats = await readJSON(task, "/reset-stats", 5000, "POST");
+        if (pending !== task) return;
+        renderStats(resetStats);
+        setActionMsg("已清零本机统计（去重缓存与连接不受影响）");
       } else {
         refreshRelayHealth(task.action === "health");
       }
@@ -1158,6 +1175,8 @@
         online = false;
         resetRelayHealth("本机客户端离线");
         setActionMsg("读取 /stats 失败: " + reason);
+      } else if (task.stage === "reset") {
+        setActionMsg("清零本机统计失败: " + reason);
       } else {
         setActionMsg("切换结果未确认，正在核对: " + reason);
       }
@@ -1177,7 +1196,7 @@
     clearTimeout(timerId);
     if (document.hidden || paused) {
       resetRelayHealth("已暂停体检");
-      if (pending && pending.stage !== "mode") {
+      if (pending && pending.stage !== "mode" && pending.stage !== "reset") {
         pending.controller.abort();
         pending = null;
       }
@@ -1199,6 +1218,8 @@
     setActionMsg("");
     refresh();
   });
+
+  el("btnResetStats").addEventListener("click", function () { refresh("reset"); });
 
   el("btnHealth").addEventListener("click", function () { refresh("health"); });
 

@@ -7,9 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wangwingzero/tokzip/internal/certs"
+	"github.com/wangwingzero/tokzip/internal/netdetect"
+	"github.com/wangwingzero/tokzip/internal/protocol"
 )
 
 func TestDashboardRelayCapabilities(test *testing.T) {
@@ -126,6 +131,14 @@ const fetch = async (path, options) => {
   if (stall && path.startsWith(stall)) {
     stalledSignal = options.signal;
     return new Promise((resolve, reject) => stalledSignal?.addEventListener('abort', () => reject(stalledSignal.reason)));
+  }
+  if (path === '/reset-stats') {
+    if (!options || options.method !== 'POST') return {ok: false, status: 405, json: async () => ({})};
+    stats.stats_epoch = (Number(stats.stats_epoch) || 0) + 1;
+    stats.stats_reset_at = '2026-12-14T10:00:25Z';
+    Object.assign(stats, {total_requests: 0, accelerated_requests: 0, total_raw_bytes: 0, total_wire_bytes: 0,
+      saved_bytes: 0, saved_percent: 0, slimmed_images: 0, fail_open_requests: 0, recent: []});
+    return {ok: true, json: async () => JSON.parse(JSON.stringify(stats))};
   }
   if (path.startsWith('/mode?')) return {ok: modeOK, status: modeOK ? 200 : 400, json: async () => modeReply};
   return {ok: true, json: async () => path === '/relay-health' ? {...health, active_relay: stats.active_relay} : JSON.parse(JSON.stringify(stats))};
@@ -599,5 +612,137 @@ assert.ok(stalledSignal.aborted);
 assert.equal(get('modeSelect').disabled, false);
 assert.doesNotMatch(get('actionMsg').textContent, /正在核对/);
 assert.equal(calls.filter(path => path.startsWith('/mode?')).length, 1);
+`)
+}
+
+func TestResetLocalStatsEndpoint(test *testing.T) {
+	started := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	slimCache := protocol.NewSlimCache(1024 * 1024)
+	known := protocol.NewKnownSetWithTTL(16, time.Hour)
+	recipes := protocol.NewRecipeCache(4, time.Hour)
+	chunkHash := [32]byte{1, 2, 3}
+	recipeID := [32]byte{4, 5, 6}
+	known.Mark(chunkHash)
+	recipes.Put(recipeID, [][32]byte{chunkHash})
+
+	relay := &relayRuntime{
+		profile:      RelayProfile{Name: "aws-sg", Default: true, BroadbandDedup: true},
+		known:        known,
+		knownRecipes: recipes,
+	}
+	app := &ClientApp{
+		allowedDomains: certs.NewExactDomainAllowlist(nil),
+		detector:       netdetect.NewDetector(filepath.Join(test.TempDir(), "mode.override")),
+		relays:         []*relayRuntime{relay},
+		defaultRelay:   relay,
+		slimCache:      slimCache,
+		startedAt:      started,
+	}
+	app.totalReqs.Store(12)
+	app.accelReqs.Store(8)
+	app.infReqs.Store(7)
+	app.infRawBytes.Store(1000)
+	app.infWireBytes.Store(200)
+	app.directSmallReqs.Store(4)
+	app.warmReqs.Store(5)
+	app.warmRawBytes.Store(800)
+	app.warmWireBytes.Store(100)
+	app.totalTtfbMs.Store(500)
+	app.ttfbReqs.Store(5)
+	app.failOpenReqs.Store(1)
+	app.streamErrors.Store(2)
+	app.uncertainReqs.Store(3)
+	app.passthroughCnt.Store(9)
+	app.passthroughUp.Store(400)
+	app.passthroughDown.Store(600)
+	app.totalRawBytes.Store(2000)
+	app.totalWireBytes.Store(300)
+	app.downRawBytes.Store(700)
+	app.downWireBytes.Store(500)
+	app.totalSlimImgs.Store(6)
+	app.totalChunksHit.Store(20)
+	app.totalChunksNew.Store(4)
+	app.recipeDeltaHit.Store(3)
+	app.headerDedupHit.Store(5)
+	app.history = []ReqSummary{{Path: "/a"}, {Path: "/b"}}
+
+	getResp := httptest.NewRecorder()
+	app.handleResetStats(getResp, httptest.NewRequest(http.MethodGet, "/reset-stats", nil))
+	if getResp.Code != http.StatusMethodNotAllowed {
+		test.Fatalf("GET /reset-stats status=%d, want 405", getResp.Code)
+	}
+	if app.totalReqs.Load() != 12 || app.statsEpoch.Load() != 0 {
+		test.Fatalf("GET must not reset stats: total=%d epoch=%d", app.totalReqs.Load(), app.statsEpoch.Load())
+	}
+
+	postResp := httptest.NewRecorder()
+	app.handleResetStats(postResp, httptest.NewRequest(http.MethodPost, "/reset-stats", nil))
+	if postResp.Code != http.StatusOK {
+		test.Fatalf("POST /reset-stats status=%d, want 200", postResp.Code)
+	}
+	var snap map[string]any
+	if err := json.Unmarshal(postResp.Body.Bytes(), &snap); err != nil {
+		test.Fatal(err)
+	}
+	if snap["stats_epoch"] != float64(1) {
+		test.Fatalf("stats_epoch=%v, want 1", snap["stats_epoch"])
+	}
+	if s, ok := snap["stats_reset_at"].(string); !ok || s == "" {
+		test.Fatalf("stats_reset_at=%v, want non-empty timestamp", snap["stats_reset_at"])
+	}
+	if snap["started_at"] != started.Format(time.RFC3339) {
+		test.Fatalf("started_at changed: got %v want %v", snap["started_at"], started.Format(time.RFC3339))
+	}
+	if snap["history_total"] != float64(0) {
+		test.Fatalf("history_total=%v, want 0", snap["history_total"])
+	}
+	if recent, ok := snap["recent"].([]any); !ok || len(recent) != 0 {
+		test.Fatalf("recent=%v, want empty slice", snap["recent"])
+	}
+	for _, field := range []string{
+		"total_requests", "accelerated_requests", "direct_small_requests",
+		"warm_requests", "warm_raw_bytes", "warm_wire_bytes",
+		"inference_requests", "inference_raw_bytes", "inference_wire_bytes",
+		"downlink_raw_bytes", "downlink_wire_bytes",
+		"fail_open_requests", "stream_errors", "uncertain_requests",
+		"passthrough_conns", "passthrough_up_bytes", "passthrough_down_bytes",
+		"total_raw_bytes", "total_wire_bytes", "saved_bytes",
+		"recipe_delta_hits", "header_dedup_hits", "slimmed_images",
+	} {
+		if snap[field] != float64(0) {
+			test.Errorf("%s=%v, want 0", field, snap[field])
+		}
+	}
+	if app.totalTtfbMs.Load() != 0 || app.ttfbReqs.Load() != 0 || app.totalChunksHit.Load() != 0 || app.totalChunksNew.Load() != 0 {
+		test.Error("internal atomic counters were not zeroed")
+	}
+	if app.slimCache != slimCache || !relay.known.Has(chunkHash) || relay.knownRecipes.Len() != 1 {
+		test.Error("resetLocalStats must preserve slimCache, known chunks, and recipe cache")
+	}
+	if gotHashes, ok := relay.knownRecipes.Get(recipeID); !ok || len(gotHashes) != 1 || gotHashes[0] != chunkHash {
+		test.Fatalf("recipe cache corrupted: ok=%v hashes=%v", ok, gotHashes)
+	}
+}
+
+func TestDashboardResetStatsButton(test *testing.T) {
+	runDashboardScript(test, `
+Object.assign(stats, {
+  stats_epoch: 0, total_requests: 15, accelerated_requests: 10,
+  total_raw_bytes: 1048576, total_wire_bytes: 104857, saved_bytes: 943719, saved_percent: 90.0,
+  slimmed_images: 12, fail_open_requests: 2, recent: [{status: 200, via: 'relay:local', raw_bytes: 100, wire_bytes: 10}]
+});
+await tick();
+assert.equal(get('btnResetStats').disabled, false);
+assert.equal(get('slimTag').textContent, '大图瘦身 12');
+get('btnResetStats').click();
+await tick();
+assert.equal(calls.filter(path => path === '/reset-stats').length, 1);
+assert.equal(get('reqCountTag').textContent, '加速 0 / 0 次');
+assert.equal(get('slimTag').textContent, '大图瘦身 0');
+assert.equal(get('failVal').textContent, '0');
+assert.match(get('actionMsg').textContent, /已清零本机统计/);
+await fireTimer();
+assert.doesNotMatch(get('actionMsg').textContent, /客户端或中继已变更/);
+assert.equal(get('reqCountTag').textContent, '加速 0 / 0 次');
 `)
 }

@@ -200,6 +200,8 @@ type ClientApp struct {
 	totalChunksNew  atomic.Int64
 	recipeDeltaHit  atomic.Int64
 	headerDedupHit  atomic.Int64
+	statsEpoch      atomic.Int64
+	statsResetAt    atomic.Int64
 	histMu          sync.Mutex
 	history         []ReqSummary
 }
@@ -775,6 +777,7 @@ func (a *ClientApp) run(ctx context.Context, ready func()) error {
 
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("/stats", a.handleStats)
+	adminMux.HandleFunc("/reset-stats", a.handleResetStats)
 	adminMux.HandleFunc("/mode", a.handleMode)
 	adminMux.HandleFunc("/relay-health", a.handleRelayHealth)
 	adminMux.HandleFunc("/", a.handleDashboard)
@@ -997,6 +1000,11 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 	copy(histCopy, a.history[start:])
 	a.histMu.Unlock()
 
+	statsResetAtStr := ""
+	if ts := a.statsResetAt.Load(); ts > 0 {
+		statsResetAtStr = time.Unix(0, ts).Format(time.RFC3339)
+	}
+
 	return map[string]any{
 		"version":                 2,
 		"version_str":             Version,
@@ -1004,6 +1012,8 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		"upstream_direct":         isDirectUpstream(a.cfg.UpstreamSOCKS5),
 		"started_at":              startedAtStr,
 		"uptime_sec":              uptimeSec,
+		"stats_epoch":             a.statsEpoch.Load(),
+		"stats_reset_at":          statsResetAtStr,
 		"mode":                    st,
 		"effective_mode":          effMode,
 		"active_proxy_host":       proxyHost,
@@ -1063,6 +1073,57 @@ func max0(v int64) int64 {
 		return 0
 	}
 	return v
+}
+
+func (a *ClientApp) resetLocalStats() {
+	a.totalReqs.Store(0)
+	a.accelReqs.Store(0)
+	a.infReqs.Store(0)
+	a.infRawBytes.Store(0)
+	a.infWireBytes.Store(0)
+	a.directSmallReqs.Store(0)
+	a.warmReqs.Store(0)
+	a.warmRawBytes.Store(0)
+	a.warmWireBytes.Store(0)
+	a.totalTtfbMs.Store(0)
+	a.ttfbReqs.Store(0)
+	a.failOpenReqs.Store(0)
+	a.streamErrors.Store(0)
+	a.uncertainReqs.Store(0)
+	a.passthroughCnt.Store(0)
+	a.passthroughUp.Store(0)
+	a.passthroughDown.Store(0)
+	a.totalRawBytes.Store(0)
+	a.totalWireBytes.Store(0)
+	a.downRawBytes.Store(0)
+	a.downWireBytes.Store(0)
+	a.totalSlimImgs.Store(0)
+	a.totalChunksHit.Store(0)
+	a.totalChunksNew.Store(0)
+	a.recipeDeltaHit.Store(0)
+	a.headerDedupHit.Store(0)
+	a.histMu.Lock()
+	a.history = nil
+	a.histMu.Unlock()
+	a.statsResetAt.Store(time.Now().UnixNano())
+	a.statsEpoch.Add(1)
+}
+
+func (a *ClientApp) handleResetStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	a.resetLocalStats()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(a.statsSnapshot(DefaultStatsRecentLimit))
 }
 
 func (a *ClientApp) handleMode(w http.ResponseWriter, r *http.Request) {
