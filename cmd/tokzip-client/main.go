@@ -53,6 +53,12 @@ const (
 	AutoBroadbandProbeTimeout     = 6 * time.Second
 	AutoBroadbandDegradeTTL       = 3 * time.Minute
 	AutoBroadbandMinProbeGap      = 10 * time.Second
+	DirectIdleConnTimeout         = 30 * time.Second
+	DirectHTTP2SendPingTimeout    = 15 * time.Second
+	DirectHTTP2PingTimeout        = 8 * time.Second
+	RelayIdleConnTimeout          = 45 * time.Second
+	RelayHTTP2SendPingTimeout     = 20 * time.Second
+	RelayHTTP2PingTimeout         = 10 * time.Second
 )
 
 type RelayProfile struct {
@@ -574,11 +580,15 @@ func (relay *relayRuntime) buildClient(upstreamSOCKS5 string) *http.Client {
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       45 * time.Second,
+		IdleConnTimeout:       RelayIdleConnTimeout,
 		ResponseHeaderTimeout: 210 * time.Second,
 		DisableCompression:    true,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: RelayHTTP2SendPingTimeout,
+			PingTimeout:     RelayHTTP2PingTimeout,
+		},
 	}
 	if prof.allowsFallback(upstreamSOCKS5) {
 		tr.DialTLSContext = relay.directThenSOCKS5(tr, upstreamSOCKS5)
@@ -680,11 +690,15 @@ func buildDirectClient(upstreamSOCKS5 string) *http.Client {
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   32,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       DirectIdleConnTimeout,
 		ResponseHeaderTimeout: 180 * time.Second,
 		DisableCompression:    true,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: DirectHTTP2SendPingTimeout,
+			PingTimeout:     DirectHTTP2PingTimeout,
+		},
 	}
 	if isDirectUpstream(upstreamSOCKS5) {
 		directTr.DialContext = (&net.Dialer{
@@ -1572,6 +1586,7 @@ func (a *ClientApp) forwardDirect(w http.ResponseWriter, r *http.Request, target
 			Error: reason, ElapsedMs: time.Since(t0).Milliseconds(),
 		})
 		if status != 0 {
+			log.Printf("[DIRECT] %s failed (%s, %dms): %v", via, reason, time.Since(t0).Milliseconds(), err)
 			http.Error(w, "upstream request failed; request not replayed", status)
 		}
 		return
@@ -1687,13 +1702,19 @@ func (a *ClientApp) refreshV2RayHost() {
 	host := extractV2RayProxyHost(data)
 	a.v2rayHostMu.Lock()
 	old := a.activeProxy
+	hadPrev := !a.v2rayLastMod.IsZero()
 	a.v2rayLastMod = st.ModTime()
 	a.v2rayLastSize = st.Size()
 	a.activeProxy = host
 	a.v2rayHostMu.Unlock()
+	if hadPrev {
+		a.closeIdleConnections()
+	}
 	if old != host {
 		log.Printf("[ROUTE] tokzip-client active proxy host updated from %s: %q -> %q", path, old, host)
 		a.wakeAutoBroadbandGuard()
+	} else if hadPrev {
+		log.Printf("[ROUTE] tokzip-client detected v2ray config reload on %q; flushed idle connections", host)
 	}
 }
 
