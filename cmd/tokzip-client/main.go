@@ -114,9 +114,25 @@ type relayRuntime struct {
 	bulkNext        atomic.Uint64
 	consecFailures  atomic.Int32
 	runtimeFailures atomic.Int32
-	circuitUntil    atomic.Int64
-	circuitOpenedAt atomic.Int64
-	viaFallback     atomic.Bool
+	circuitUntil        atomic.Int64
+	circuitOpenedAt     atomic.Int64
+	viaFallback         atomic.Bool
+	directCooldownUntil atomic.Int64
+}
+
+func (relay *relayRuntime) inDirectCooldown(now time.Time) bool {
+	if relay == nil {
+		return false
+	}
+	until := relay.directCooldownUntil.Load()
+	return until > 0 && now.UnixNano() < until
+}
+
+func (relay *relayRuntime) clearDirectCooldown() {
+	if relay == nil {
+		return
+	}
+	relay.directCooldownUntil.Store(0)
 }
 
 func (relay *relayRuntime) isCircuitOpen(now time.Time) bool {
@@ -253,6 +269,7 @@ type ClientApp struct {
 	activeProxy     string
 	v2rayLastMod    time.Time
 	v2rayLastSize   int64
+	lastNetSig      atomic.Value
 	autoGuardMu     sync.Mutex
 	autoGuard       autoBroadbandGuardState
 	guardWakeup     chan struct{}
@@ -737,6 +754,7 @@ func (a *ClientApp) closeIdleConnections() {
 		}
 	}
 	for _, relay := range a.relays {
+		relay.clearDirectCooldown()
 		relay.closeIdleConnections()
 	}
 }
@@ -1766,6 +1784,9 @@ func (a *ClientApp) setActiveProxyHost(host string) {
 	a.activeProxy = norm
 	a.v2rayHostMu.Unlock()
 	if old != norm {
+		for _, rt := range a.relays {
+			rt.clearDirectCooldown()
+		}
 		log.Printf("[ROUTE] tokzip-client active proxy host changed: %q -> %q", old, norm)
 		a.wakeAutoBroadbandGuard()
 	}
@@ -2028,6 +2049,10 @@ func (a *ClientApp) runAutoBroadbandGuard(ctx context.Context, stop <-chan struc
 }
 
 func (a *ClientApp) selectRoute(base netdetect.Status) (netdetect.Mode, *relayRuntime) {
+	sig := fmt.Sprintf("%s|%s", base.EffectiveMode, base.WlanCost)
+	if prev, _ := a.lastNetSig.Swap(sig).(string); prev != "" && prev != sig {
+		a.closeIdleConnections()
+	}
 	if a.hubPaused.Load() || strings.EqualFold(strings.TrimSpace(base.Override), string(netdetect.ModeBypass)) {
 		return netdetect.ModeBypass, nil
 	}

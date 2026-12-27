@@ -145,3 +145,188 @@ func TestRelayFallbackConfig(test *testing.T) {
 		}
 	}
 }
+
+func TestRelayDirectDialCooldown(test *testing.T) {
+	oldTimeout := relayDirectDialTimeout
+	oldCooldown := relayDirectFallbackCooldown
+	relayDirectDialTimeout = 200 * time.Millisecond
+	relayDirectFallbackCooldown = 350 * time.Millisecond
+	test.Cleanup(func() {
+		relayDirectDialTimeout = oldTimeout
+		relayDirectFallbackCooldown = oldCooldown
+	})
+
+	var requests atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	// Broken direct endpoint simulates a firewall stalling/dropping packets until timeout.
+	broken := relayTestListener(test)
+	var directHits atomic.Int64
+	var directHang atomic.Bool
+	directHang.Store(true)
+	go func() {
+		for {
+			conn, err := broken.Accept()
+			if err != nil {
+				return
+			}
+			directHits.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				if directHang.Load() {
+					time.Sleep(400 * time.Millisecond)
+				}
+			}(conn)
+		}
+	}()
+
+	proxy := relayTestListener(test)
+	var proxyHits atomic.Int64
+	var proxyReject atomic.Bool
+	go func() {
+		for {
+			client, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				if proxyReject.Load() {
+					return
+				}
+				reader := bufio.NewReader(c)
+				host, port, isSOCKS, err := socks5.AcceptClientProxy(c, reader)
+				if err != nil || !isSOCKS || fmt.Sprintf("%s:%d", host, port) != broken.Addr().String() {
+					return
+				}
+				proxyHits.Add(1)
+				upstream, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				go func() { _, _ = io.Copy(upstream, reader) }()
+				_, _ = io.Copy(c, upstream)
+			}(client)
+		}
+	}()
+
+	pin := fmt.Sprintf("%x", sha256.Sum256(server.Certificate().Raw))
+	profile := RelayProfile{
+		Name:            "cooldown-test",
+		RelayURL:        "https://" + broken.Addr().String() + "/v1/relay",
+		RelayCertSHA256: pin,
+		DirectRelay:     true,
+		SOCKS5Fallback:  true,
+	}
+	override := filepath.Join(test.TempDir(), "mode.override")
+	if err := os.WriteFile(override, []byte("broadband-dedup"), 0o600); err != nil {
+		test.Fatal(err)
+	}
+	app := NewClientApp(Config{
+		Relays:         []RelayProfile{profile},
+		UpstreamSOCKS5: proxy.Addr().String(),
+		OverridePath:   override,
+	}, nil)
+	defer app.closeIdleConnections()
+
+	doGet := func() (int, time.Duration, error) {
+		ctx, cancel := context.WithTimeout(test.Context(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+broken.Addr().String()+"/healthz", nil)
+		if err != nil {
+			return 0, 0, err
+		}
+		t0 := time.Now()
+		resp, err := app.defaultRelay.nextFastClient().Do(req)
+		elapsed := time.Since(t0)
+		if err != nil {
+			return 0, elapsed, err
+		}
+		resp.Body.Close()
+		return resp.StatusCode, elapsed, nil
+	}
+
+	// 1. First request stalls on direct timeout, then succeeds via SOCKS5 and opens cooldown.
+	code, _, err := doGet()
+	if err != nil || code != http.StatusOK {
+		test.Fatalf("req1 failed: code=%d err=%v", code, err)
+	}
+	if directHits.Load() != 1 || proxyHits.Load() != 1 || !app.defaultRelay.inDirectCooldown(time.Now()) {
+		test.Fatalf("req1 unexpected state: direct=%d proxy=%d cooldown=%t", directHits.Load(), proxyHits.Load(), app.defaultRelay.inDirectCooldown(time.Now()))
+	}
+
+	// 2. Flushing only transport idle conns keeps cooldown: next dial skips direct completely and is fast.
+	app.defaultRelay.closeIdleConnections()
+	code, elapsed2, err := doGet()
+	if err != nil || code != http.StatusOK {
+		test.Fatalf("req2 failed: code=%d err=%v", code, err)
+	}
+	if directHits.Load() != 1 || proxyHits.Load() != 2 || elapsed2 >= relayDirectDialTimeout {
+		test.Fatalf("req2 should skip direct: direct=%d proxy=%d elapsed=%v", directHits.Load(), proxyHits.Load(), elapsed2)
+	}
+
+	// 3. Clearing cooldown re-probes direct.
+	app.defaultRelay.clearDirectCooldown()
+	app.defaultRelay.closeIdleConnections()
+	code, _, err = doGet()
+	if err != nil || code != http.StatusOK {
+		test.Fatalf("req3 failed: code=%d err=%v", code, err)
+	}
+	if directHits.Load() != 2 || proxyHits.Load() != 3 {
+		test.Fatalf("req3 should re-probe direct: direct=%d proxy=%d", directHits.Load(), proxyHits.Load())
+	}
+
+	// 4. Waiting past cooldown also re-probes direct.
+	time.Sleep(relayDirectFallbackCooldown + 40*time.Millisecond)
+	app.defaultRelay.closeIdleConnections()
+	code, _, err = doGet()
+	if err != nil || code != http.StatusOK {
+		test.Fatalf("req4 failed: code=%d err=%v", code, err)
+	}
+	if directHits.Load() != 3 || proxyHits.Load() != 4 {
+		test.Fatalf("req4 after expiry should re-probe direct: direct=%d proxy=%d", directHits.Load(), proxyHits.Load())
+	}
+
+	// 5. During cooldown, if SOCKS5 fails, cooldown is cleared and direct is attempted once.
+	if !app.defaultRelay.inDirectCooldown(time.Now()) {
+		test.Fatal("expected cooldown active before req5")
+	}
+	proxyReject.Store(true)
+	app.defaultRelay.closeIdleConnections()
+	if _, _, err := doGet(); err == nil {
+		test.Fatal("expected req5 failure when both SOCKS5 and direct fail")
+	}
+	if directHits.Load() != 4 || app.defaultRelay.inDirectCooldown(time.Now()) {
+		test.Fatalf("req5 should clear cooldown and try direct: direct=%d cooldown=%t", directHits.Load(), app.defaultRelay.inDirectCooldown(time.Now()))
+	}
+	proxyReject.Store(false)
+
+	// 6. Pin mismatch on direct MUST NOT set cooldown or fall back to SOCKS5.
+	badProfile := RelayProfile{
+		Name:            "bad-pin-test",
+		RelayURL:        "https://" + server.Listener.Addr().String() + "/v1/relay",
+		RelayCertSHA256: strings.Repeat("0", 64),
+		DirectRelay:     true,
+		SOCKS5Fallback:  true,
+	}
+	badApp := NewClientApp(Config{
+		Relays:         []RelayProfile{badProfile},
+		UpstreamSOCKS5: proxy.Addr().String(),
+		OverridePath:   override,
+	}, nil)
+	defer badApp.closeIdleConnections()
+	req, _ := http.NewRequestWithContext(test.Context(), http.MethodGet, "https://"+server.Listener.Addr().String()+"/healthz", nil)
+	if _, err := badApp.defaultRelay.nextFastClient().Do(req); err == nil {
+		test.Fatal("expected pin mismatch error")
+	}
+	if badApp.defaultRelay.inDirectCooldown(time.Now()) || proxyHits.Load() != 4 {
+		test.Fatalf("pin mismatch must not trigger cooldown or fallback: cooldown=%t proxy=%d", badApp.defaultRelay.inDirectCooldown(time.Now()), proxyHits.Load())
+	}
+}
