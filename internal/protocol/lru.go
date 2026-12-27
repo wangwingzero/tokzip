@@ -1,8 +1,10 @@
 package protocol
 
 import (
+	"cmp"
 	"container/list"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -207,18 +209,27 @@ type RecipeEntry struct {
 	Hashes [][32]byte
 }
 
+const (
+	recipeAnchorStride        = 4
+	recipeAnchorMinCacheLen   = 64
+	recipeAnchorMaxCandidates = 32
+)
+
 // RecipeCache stores recent recipes for prefix/subslice-delta compression on both client and server.
 type RecipeCache struct {
-	mu    sync.Mutex
-	max   int
-	ttl   time.Duration
-	ll    *list.List
-	items map[[32]byte]*list.Element
+	mu      sync.Mutex
+	max     int
+	ttl     time.Duration
+	seq     uint64
+	ll      *list.List
+	items   map[[32]byte]*list.Element
+	anchors map[[32]byte]map[*list.Element]struct{}
 }
 
 type recipeNode struct {
 	entry     RecipeEntry
 	expiresAt time.Time
+	seq       uint64
 }
 
 func NewRecipeCache(maxEntries int, ttl time.Duration) *RecipeCache {
@@ -230,6 +241,49 @@ func NewRecipeCache(maxEntries int, ttl time.Duration) *RecipeCache {
 	}
 }
 
+func (r *RecipeCache) indexNode(el *list.Element, hashes [][32]byte) {
+	if len(hashes) == 0 {
+		return
+	}
+	if r.anchors == nil {
+		r.anchors = make(map[[32]byte]map[*list.Element]struct{})
+	}
+	for i := 0; i < len(hashes); i += recipeAnchorStride {
+		h := hashes[i]
+		bucket := r.anchors[h]
+		if bucket == nil {
+			bucket = make(map[*list.Element]struct{}, 1)
+			r.anchors[h] = bucket
+		}
+		bucket[el] = struct{}{}
+	}
+}
+
+func (r *RecipeCache) unindexNode(el *list.Element, hashes [][32]byte) {
+	if r.anchors == nil {
+		return
+	}
+	for i := 0; i < len(hashes); i += recipeAnchorStride {
+		h := hashes[i]
+		if bucket, ok := r.anchors[h]; ok {
+			delete(bucket, el)
+			if len(bucket) == 0 {
+				delete(r.anchors, h)
+			}
+		}
+	}
+}
+
+func (r *RecipeCache) removeElement(el *list.Element) {
+	if el == nil {
+		return
+	}
+	nd := el.Value.(*recipeNode)
+	r.unindexNode(el, nd.entry.Hashes)
+	delete(r.items, nd.entry.ID)
+	r.ll.Remove(el)
+}
+
 func (cache *RecipeCache) Get(id [32]byte) ([][32]byte, bool) {
 	cache.mu.Lock()
 	element, ok := cache.items[id]
@@ -239,11 +293,12 @@ func (cache *RecipeCache) Get(id [32]byte) ([][32]byte, bool) {
 	}
 	node := element.Value.(*recipeNode)
 	if cache.ttl > 0 && !time.Now().Before(node.expiresAt) {
-		delete(cache.items, id)
-		cache.ll.Remove(element)
+		cache.removeElement(element)
 		cache.mu.Unlock()
 		return nil, false
 	}
+	cache.seq++
+	node.seq = cache.seq
 	cache.ll.MoveToFront(element)
 	hashes := node.entry.Hashes
 	cache.mu.Unlock()
@@ -264,41 +319,116 @@ func (r *RecipeCache) Put(id [32]byte, hashes [][32]byte) {
 	}
 	if el, ok := r.items[id]; ok {
 		nd := el.Value.(*recipeNode)
+		r.unindexNode(el, nd.entry.Hashes)
 		nd.entry.Hashes = cp
 		nd.expiresAt = exp
+		r.seq++
+		nd.seq = r.seq
+		r.indexNode(el, cp)
 		r.ll.MoveToFront(el)
 		return
 	}
+	r.seq++
 	el := r.ll.PushFront(&recipeNode{
 		entry:     RecipeEntry{ID: id, Hashes: cp},
 		expiresAt: exp,
+		seq:       r.seq,
 	})
 	r.items[id] = el
+	r.indexNode(el, cp)
 	for r.ll.Len() > r.max {
 		back := r.ll.Back()
 		if back == nil {
 			break
 		}
-		delete(r.items, back.Value.(*recipeNode).entry.ID)
-		r.ll.Remove(back)
+		r.removeElement(back)
 	}
 }
 
 func (cache *RecipeCache) snapshot(minLen int) []RecipeEntry {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
+	return cache.snapshotLocked(minLen)
+}
+
+func (cache *RecipeCache) snapshotLocked(minLen int) []RecipeEntry {
 	entries := make([]RecipeEntry, 0, cache.ll.Len())
 	now := time.Now()
 	for element := cache.ll.Front(); element != nil; {
 		next := element.Next()
 		node := element.Value.(*recipeNode)
 		if cache.ttl > 0 && !now.Before(node.expiresAt) {
-			delete(cache.items, node.entry.ID)
-			cache.ll.Remove(element)
+			cache.removeElement(element)
 		} else if len(node.entry.Hashes) >= minLen {
 			entries = append(entries, node.entry)
 		}
 		element = next
+	}
+	return entries
+}
+
+func (cache *RecipeCache) candidateSnapshot(target [][32]byte, minLen int) []RecipeEntry {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if minLen < recipeAnchorStride || len(cache.items) <= recipeAnchorMinCacheLen {
+		return cache.snapshotLocked(minLen)
+	}
+	now := time.Now()
+	var seen map[[32]byte]struct{}
+	var hits map[*list.Element]int
+	for _, hash := range target {
+		bucket := cache.anchors[hash]
+		if len(bucket) == 0 {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[[32]byte]struct{}, min(len(target), 64))
+		} else if _, dup := seen[hash]; dup {
+			continue
+		}
+		seen[hash] = struct{}{}
+		for element := range bucket {
+			node := element.Value.(*recipeNode)
+			if cache.ttl > 0 && !now.Before(node.expiresAt) {
+				cache.removeElement(element)
+				continue
+			}
+			if len(node.entry.Hashes) < minLen {
+				continue
+			}
+			if hits == nil {
+				hits = make(map[*list.Element]int)
+			}
+			hits[element]++
+		}
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+	type candidate struct {
+		entry RecipeEntry
+		hits  int
+		seq   uint64
+	}
+	scored := make([]candidate, 0, len(hits))
+	for element, hitCount := range hits {
+		node := element.Value.(*recipeNode)
+		scored = append(scored, candidate{
+			entry: node.entry,
+			hits:  hitCount,
+			seq:   node.seq,
+		})
+	}
+	slices.SortFunc(scored, func(a, b candidate) int {
+		if a.hits != b.hits {
+			return cmp.Compare(b.hits, a.hits)
+		}
+		return cmp.Compare(b.seq, a.seq)
+	})
+	limit := min(len(scored), recipeAnchorMaxCandidates)
+	entries := make([]RecipeEntry, limit)
+	for i := range limit {
+		entries[i] = scored[i].entry
 	}
 	return entries
 }
@@ -426,8 +556,12 @@ func (cache *RecipeCache) FindBestRun(target [][32]byte, minLen int) (baseID [32
 	if len(target) < minLen {
 		return baseID, 0, 0, 0
 	}
+	candidates := cache.candidateSnapshot(target, minLen)
+	if len(candidates) == 0 {
+		return baseID, 0, 0, 0
+	}
 	var index suffixAutomaton
-	for _, entry := range cache.snapshot(minLen) {
+	for _, entry := range candidates {
 		limit := min(len(entry.Hashes), len(target))
 		if limit <= matchLen {
 			continue
@@ -453,8 +587,7 @@ func (r *RecipeCache) Forget(id [32]byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if el, ok := r.items[id]; ok {
-		delete(r.items, id)
-		r.ll.Remove(el)
+		r.removeElement(el)
 	}
 }
 
@@ -463,6 +596,7 @@ func (r *RecipeCache) Clear() {
 	defer r.mu.Unlock()
 	r.ll.Init()
 	r.items = make(map[[32]byte]*list.Element)
+	r.anchors = make(map[[32]byte]map[*list.Element]struct{})
 }
 
 func (r *RecipeCache) Len() int {

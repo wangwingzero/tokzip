@@ -36,29 +36,38 @@ import (
 var Version = "dev"
 
 const (
-	FastLaneMaxFrameBytes        = 32 * 1024
-	DefaultBroadbandMinBytes     = 65536
-	MaxHistoryEntries            = 200
-	DefaultStatsRecentLimit      = 10
-	DefaultRelayFastConns        = 4
-	DefaultRelayBulkConns        = 2
-	MaxRelayPoolConns            = 16
-	RelayCircuitFailureThreshold  = 3
-	RelayCircuitOpenDuration      = 15 * time.Second
-	AutoBroadbandDegradeLatencyMs = 1500
-	AutoBroadbandRecoverLatencyMs = 800
-	AutoBroadbandDegradeStreak    = 2
-	AutoBroadbandRecoverStreak    = 2
-	AutoBroadbandProbeInterval    = 30 * time.Second
-	AutoBroadbandProbeTimeout     = 6 * time.Second
-	AutoBroadbandDegradeTTL       = 3 * time.Minute
-	AutoBroadbandMinProbeGap      = 10 * time.Second
-	DirectIdleConnTimeout         = 30 * time.Second
-	DirectHTTP2SendPingTimeout    = 15 * time.Second
-	DirectHTTP2PingTimeout        = 8 * time.Second
-	RelayIdleConnTimeout          = 45 * time.Second
-	RelayHTTP2SendPingTimeout     = 20 * time.Second
-	RelayHTTP2PingTimeout         = 10 * time.Second
+	FastLaneMaxFrameBytes           = 32 * 1024
+	DefaultBroadbandMinBytes        = 65536
+	MaxHistoryEntries               = 200
+	DefaultStatsRecentLimit         = 10
+	DefaultRelayFastConns           = 4
+	DefaultRelayBulkConns           = 2
+	MaxRelayPoolConns               = 64
+	RelayCircuitFailureThreshold    = 3
+	RelayCircuitOpenDuration        = 15 * time.Second
+	RelayRuntimeFailureThreshold    = 5
+	RelayRuntimeCircuitOpenDuration = 30 * time.Second
+	ClientKnownSetMax               = 524288
+	ClientKnownSetTTL               = 24 * time.Hour
+	ClientRecipeCacheMax            = 2048
+	ClientRecipeCacheTTL            = 24 * time.Hour
+	LocalMITMMaxConcurrentStreams   = 1024
+	RelayResponseHeaderTimeout      = 330 * time.Second
+	DirectResponseHeaderTimeout     = 300 * time.Second
+	AutoBroadbandDegradeLatencyMs   = 5000
+	AutoBroadbandRecoverLatencyMs   = 3000
+	AutoBroadbandDegradeStreak      = 2
+	AutoBroadbandRecoverStreak      = 2
+	AutoBroadbandProbeInterval      = 30 * time.Second
+	AutoBroadbandProbeTimeout       = 8 * time.Second
+	AutoBroadbandDegradeTTL         = 3 * time.Minute
+	AutoBroadbandMinProbeGap        = 10 * time.Second
+	DirectIdleConnTimeout           = 30 * time.Second
+	DirectHTTP2SendPingTimeout      = 15 * time.Second
+	DirectHTTP2PingTimeout          = 8 * time.Second
+	RelayIdleConnTimeout            = 45 * time.Second
+	RelayHTTP2SendPingTimeout       = 20 * time.Second
+	RelayHTTP2PingTimeout           = 10 * time.Second
 )
 
 type RelayProfile struct {
@@ -96,16 +105,18 @@ type Config struct {
 }
 
 type relayRuntime struct {
-	profile        RelayProfile
-	known          *protocol.KnownSet
-	knownRecipes   *protocol.RecipeCache
-	fastClients    []*http.Client
-	bulkClients    []*http.Client
-	fastNext       atomic.Uint64
-	bulkNext       atomic.Uint64
-	consecFailures atomic.Int32
-	circuitUntil   atomic.Int64
-	viaFallback    atomic.Bool
+	profile         RelayProfile
+	known           *protocol.KnownSet
+	knownRecipes    *protocol.RecipeCache
+	fastClients     []*http.Client
+	bulkClients     []*http.Client
+	fastNext        atomic.Uint64
+	bulkNext        atomic.Uint64
+	consecFailures  atomic.Int32
+	runtimeFailures atomic.Int32
+	circuitUntil    atomic.Int64
+	circuitOpenedAt atomic.Int64
+	viaFallback     atomic.Bool
 }
 
 func (relay *relayRuntime) isCircuitOpen(now time.Time) bool {
@@ -121,6 +132,16 @@ func (relay *relayRuntime) recordSuccess() {
 		return
 	}
 	relay.consecFailures.Store(0)
+	relay.runtimeFailures.Store(0)
+}
+
+func (relay *relayRuntime) clearCircuit() {
+	if relay == nil {
+		return
+	}
+	relay.consecFailures.Store(0)
+	relay.runtimeFailures.Store(0)
+	relay.circuitUntil.Store(0)
 }
 
 func (relay *relayRuntime) recordConnectFailure(now time.Time) bool {
@@ -132,7 +153,9 @@ func (relay *relayRuntime) recordConnectFailure(now time.Time) bool {
 		next := cur + 1
 		if next >= RelayCircuitFailureThreshold {
 			if relay.consecFailures.CompareAndSwap(cur, 0) {
+				openedAt := now.UnixNano()
 				until := now.Add(RelayCircuitOpenDuration).UnixNano()
+				relay.circuitOpenedAt.Store(openedAt)
 				for {
 					old := relay.circuitUntil.Load()
 					if until <= old || relay.circuitUntil.CompareAndSwap(old, until) {
@@ -147,6 +170,38 @@ func (relay *relayRuntime) recordConnectFailure(now time.Time) bool {
 			return false
 		}
 	}
+}
+
+func (relay *relayRuntime) recordRuntimeFailure(now time.Time) bool {
+	if relay == nil {
+		return false
+	}
+	for {
+		cur := relay.runtimeFailures.Load()
+		next := cur + 1
+		if next >= RelayRuntimeFailureThreshold {
+			if relay.runtimeFailures.CompareAndSwap(cur, 0) {
+				openedAt := now.UnixNano()
+				until := now.Add(RelayRuntimeCircuitOpenDuration).UnixNano()
+				relay.circuitOpenedAt.Store(openedAt)
+				for {
+					old := relay.circuitUntil.Load()
+					if until <= old || relay.circuitUntil.CompareAndSwap(old, until) {
+						break
+					}
+				}
+				return true
+			}
+			continue
+		}
+		if relay.runtimeFailures.CompareAndSwap(cur, next) {
+			return false
+		}
+	}
+}
+
+func isRelayRuntimeErrorStatus(resp *http.Response) bool {
+	return resp != nil && resp.Header.Get("X-TokZip-Relay-Error") != ""
 }
 
 type ReqSummary struct {
@@ -174,12 +229,13 @@ type ReqSummary struct {
 }
 
 type autoBroadbandGuardState struct {
-	degraded      bool
-	badStreak     int
-	goodStreak    int
-	lastChecked   time.Time
-	lastLatencyMs int64
-	reason        string
+	degraded         bool
+	badStreak        int
+	goodStreak       int
+	lastChecked      time.Time
+	lastCircuitProbe time.Time
+	lastLatencyMs    int64
+	reason           string
 }
 
 type ClientApp struct {
@@ -578,10 +634,10 @@ func (relay *relayRuntime) buildClient(upstreamSOCKS5 string) *http.Client {
 			VerifyPeerCertificate: verifyPinnedCert(expectedFP),
 		},
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   16,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       RelayIdleConnTimeout,
-		ResponseHeaderTimeout: 210 * time.Second,
+		ResponseHeaderTimeout: RelayResponseHeaderTimeout,
 		DisableCompression:    true,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
@@ -691,7 +747,7 @@ func buildDirectClient(upstreamSOCKS5 string) *http.Client {
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       DirectIdleConnTimeout,
-		ResponseHeaderTimeout: 180 * time.Second,
+		ResponseHeaderTimeout: DirectResponseHeaderTimeout,
 		DisableCompression:    true,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
@@ -748,13 +804,13 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 	for _, prof := range profiles {
 		rt := &relayRuntime{
 			profile:      prof,
-			known:        protocol.NewKnownSetWithTTL(131072, 4*time.Hour),
-			knownRecipes: protocol.NewRecipeCache(256, 4*time.Hour),
+			known:        protocol.NewKnownSetWithTTL(ClientKnownSetMax, ClientKnownSetTTL),
+			knownRecipes: protocol.NewRecipeCache(ClientRecipeCacheMax, ClientRecipeCacheTTL),
 		}
 		rt.fastClients = rt.buildClients(cfg.UpstreamSOCKS5, cfg.RelayFastConns)
 		rt.bulkClients = rt.buildClients(cfg.UpstreamSOCKS5, cfg.RelayBulkConns)
 		app.relays = append(app.relays, rt)
-		if prof.Default && app.defaultRelay == nil {
+		if prof.Default && !prof.NodeBound && app.defaultRelay == nil {
 			app.defaultRelay = rt
 		}
 	}
@@ -810,7 +866,7 @@ func (a *ClientApp) run(ctx context.Context, ready func()) error {
 			}
 		}
 	}()
-	if a.cfg.AutoBroadband && a.defaultRelay != nil && a.defaultRelay.profile.Default && a.defaultRelay.profile.BroadbandDedup {
+	if a.defaultRelay != nil && a.defaultRelay.profile.Default {
 		go a.runAutoBroadbandGuard(ctx, stopDet)
 	}
 
@@ -927,14 +983,24 @@ func (a *ClientApp) imageSlimActiveForMode(effMode netdetect.Mode) bool {
 }
 
 func (a *ClientApp) fallbackRelayFor(primary *relayRuntime, effMode netdetect.Mode, now time.Time) *relayRuntime {
-	fb := a.defaultRelay
-	if fb == nil || fb == primary || !fb.profile.Default || fb.isCircuitOpen(now) {
-		return nil
+	eligible := func(cand *relayRuntime) bool {
+		if cand == nil || cand == primary || !cand.profile.Default || cand.profile.NodeBound || cand.isCircuitOpen(now) {
+			return false
+		}
+		if effMode == netdetect.ModeBroadbandDedup && !cand.profile.BroadbandDedup {
+			return false
+		}
+		return true
 	}
-	if effMode == netdetect.ModeBroadbandDedup && !fb.profile.BroadbandDedup {
-		return nil
+	if eligible(a.defaultRelay) {
+		return a.defaultRelay
 	}
-	return fb
+	for _, cand := range a.relays {
+		if eligible(cand) {
+			return cand
+		}
+	}
+	return nil
 }
 
 func (a *ClientApp) resolveOperationalRelay(effMode netdetect.Mode, primary *relayRuntime, now time.Time) (*relayRuntime, bool) {
@@ -978,7 +1044,7 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		fallbackEnabled = selRelay.profile.allowsFallback(a.cfg.UpstreamSOCKS5)
 		fallbackActive = fallbackEnabled && selRelay.viaFallback.Load()
 		if rem := time.Unix(0, selRelay.circuitUntil.Load()).Sub(now); rem > 0 {
-			cbRemaining = int64(rem.Seconds())
+			cbRemaining = int64((rem + time.Second - 1) / time.Second)
 		}
 	}
 	raw := a.totalRawBytes.Load()
@@ -1257,6 +1323,7 @@ func (a *ClientApp) handleConn(ctx context.Context, c net.Conn) {
 	srv := &http.Server{
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       180 * time.Second,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: LocalMITMMaxConcurrentStreams},
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ConnState: func(_ net.Conn, state http.ConnState) {
 			if state == http.StateClosed || state == http.StateHijacked {
@@ -1401,7 +1468,6 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 				result = fbRes
 				result.stats.WireBytes = totalWireSent
 				err = nil
-				fb.recordSuccess()
 			} else if errors.Is(fbErr, errNotSubmitted) {
 				fb.recordConnectFailure(time.Now())
 				a.failOpenReqs.Add(1)
@@ -1422,16 +1488,41 @@ func (a *ClientApp) handleInterceptedHTTP(w http.ResponseWriter, r *http.Request
 	}
 	prep = nil
 	if err == nil {
-		relay.recordSuccess()
 		if result.bypass != "" {
+			if result.bypass != "direct-enc-err" {
+				relay.recordSuccess()
+			}
 			direct(result.bypass, totalWireSent)
 			return
+		}
+		if isRelayRuntimeErrorStatus(result.response) {
+			log.Printf("[RELAY-5XX] relay=%s mode=%s status=%d elapsed=%dms",
+				relay.profile.Name, effMode, result.response.StatusCode, time.Since(t0).Milliseconds())
+			if effMode == netdetect.ModeBroadbandDedup {
+				if relay.recordRuntimeFailure(time.Now()) {
+					log.Printf("[CIRCUIT] relay=%s opened for %s after %d runtime failures",
+						relay.profile.Name, RelayRuntimeCircuitOpenDuration, RelayRuntimeFailureThreshold)
+					a.wakeAutoBroadbandGuard()
+				}
+			}
+		} else {
+			relay.recordSuccess()
 		}
 	}
 	if err != nil {
 		rawLen := len(wireInBody)
 		wireInBody = nil
 		body = nil
+		log.Printf("[RELAY-ERR] relay=%s mode=%s lane=%s raw=%d wire=%d elapsed=%dms err=%s",
+			relay.profile.Name, effMode, result.lane, rawLen, totalWireSent, time.Since(t0).Milliseconds(),
+			sanitizeRelayErr(err, relay.profile.RelayPSK, relay.profile.RelayCertSHA256))
+		if effMode == netdetect.ModeBroadbandDedup {
+			if relay.recordRuntimeFailure(time.Now()) {
+				log.Printf("[CIRCUIT] relay=%s opened for %s after %d runtime failures",
+					relay.profile.Name, RelayRuntimeCircuitOpenDuration, RelayRuntimeFailureThreshold)
+				a.wakeAutoBroadbandGuard()
+			}
+		}
 		a.uncertainReqs.Add(1)
 		a.totalRawBytes.Add(length)
 		a.totalWireBytes.Add(int64(totalWireSent))
@@ -1827,16 +1918,67 @@ func (a *ClientApp) observeAutoBroadbandHealth(relay *relayRuntime, item RelayHe
 }
 
 func (a *ClientApp) runAutoBroadbandGuard(ctx context.Context, stop <-chan struct{}) {
-	probeOnce := func() {
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	scheduleRetry := func(wait time.Duration) {
+		if wait <= 0 {
+			wait = AutoBroadbandMinProbeGap
+		}
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(wait)
+		} else {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(wait)
+		}
+		retryCh = retryTimer.C
+	}
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryCh = nil
+		}
+	}
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
+
+	probeOnce := func(wakeReason string) {
 		st := a.detector.Status()
-		if !a.isAutoBroadbandCandidate(st) {
+		isCandidate := a.isAutoBroadbandCandidate(st)
+		now := time.Now()
+		circuitOpen := a.defaultRelay != nil && a.defaultRelay.isCircuitOpen(now)
+		if !isCandidate && !circuitOpen {
+			stopRetry()
 			return
 		}
-		now := time.Now()
 		a.autoGuardMu.Lock()
-		tooSoon := !a.autoGuard.lastChecked.IsZero() && now.Sub(a.autoGuard.lastChecked) < AutoBroadbandMinProbeGap
+		var last time.Time
+		if circuitOpen && wakeReason != "ticker" {
+			last = a.autoGuard.lastCircuitProbe
+		} else if isCandidate {
+			last = a.autoGuard.lastChecked
+		} else {
+			last = a.autoGuard.lastCircuitProbe
+		}
+		elapsed := now.Sub(last)
+		tooSoon := !last.IsZero() && elapsed < AutoBroadbandMinProbeGap
 		a.autoGuardMu.Unlock()
 		if tooSoon {
+			if circuitOpen {
+				scheduleRetry(AutoBroadbandMinProbeGap - elapsed)
+			}
 			return
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, AutoBroadbandProbeTimeout)
@@ -1845,8 +1987,20 @@ func (a *ClientApp) runAutoBroadbandGuard(ctx context.Context, stop <-chan struc
 		if ctx.Err() != nil {
 			return
 		}
+		now = time.Now()
+		stillOpen := a.defaultRelay != nil && a.defaultRelay.isCircuitOpen(now)
+		if circuitOpen {
+			a.autoGuardMu.Lock()
+			a.autoGuard.lastCircuitProbe = now
+			a.autoGuardMu.Unlock()
+		}
 		if a.isAutoBroadbandCandidate(a.detector.Status()) {
-			a.observeAutoBroadbandHealth(a.defaultRelay, item, time.Now())
+			a.observeAutoBroadbandHealth(a.defaultRelay, item, now)
+		}
+		if stillOpen {
+			scheduleRetry(AutoBroadbandMinProbeGap)
+		} else {
+			stopRetry()
 		}
 	}
 
@@ -1861,11 +2015,14 @@ func (a *ClientApp) runAutoBroadbandGuard(ctx context.Context, stop <-chan struc
 		case <-ctx.Done():
 			return
 		case <-initial.C:
-			probeOnce()
+			probeOnce("initial")
 		case <-ticker.C:
-			probeOnce()
+			probeOnce("ticker")
+		case <-retryCh:
+			retryCh = nil
+			probeOnce("retry")
 		case <-a.guardWakeup:
-			probeOnce()
+			probeOnce("wakeup")
 		}
 	}
 }

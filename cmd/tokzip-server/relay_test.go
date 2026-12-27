@@ -251,7 +251,7 @@ func TestRelayDefaultHealthAndHeaderTimeout(test *testing.T) {
 	if health["cache_capacity_bytes"] != float64(8<<20) || health["max_inner_bytes"] != float64(128<<20) || health["downlink_gzip"] != true {
 		test.Errorf("unexpected default budget: %v", health)
 	}
-	if server.upstreamTr.ResponseHeaderTimeout != 180*time.Second {
+	if server.upstreamTr.ResponseHeaderTimeout != 300*time.Second {
 		test.Errorf("upstream response header timeout = %s", server.upstreamTr.ResponseHeaderTimeout)
 	}
 }

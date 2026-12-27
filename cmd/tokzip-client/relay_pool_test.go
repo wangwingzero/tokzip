@@ -62,8 +62,15 @@ func TestRelayPoolConfigDefaultsAndClamping(t *testing.T) {
 			wantDirectPool: 1,
 		},
 		{
+			name:           "production 16/12 stays unclamped",
+			rawJSON:        `{"relay_url":"https://relay.test/v1/relay","relay_fast_conns":16,"relay_bulk_conns":12}`,
+			wantFast:       16,
+			wantBulk:       12,
+			wantDirectPool: 16,
+		},
+		{
 			name:           "clamped to max",
-			rawJSON:        `{"relay_url":"https://relay.test/v1/relay","relay_fast_conns":99,"relay_bulk_conns":32}`,
+			rawJSON:        `{"relay_url":"https://relay.test/v1/relay","relay_fast_conns":99,"relay_bulk_conns":80}`,
 			wantFast:       MaxRelayPoolConns,
 			wantBulk:       MaxRelayPoolConns,
 			wantDirectPool: MaxRelayPoolConns,

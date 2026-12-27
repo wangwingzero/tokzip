@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -767,5 +772,364 @@ func TestReconstructSemMixedConcurrencyStress(t *testing.T) {
 	}
 	if used := len(srv.reconstructSem); used != 0 {
 		t.Fatalf("reconstructSem leaked %d slot(s) after mixed stress", used)
+	}
+}
+
+func TestUpstreamTransportPoolRoundRobinAndLimits(t *testing.T) {
+	// Verify clampUpstreamConns bounds.
+	for _, tc := range []struct {
+		in   int
+		want int
+	}{
+		{-5, 1},
+		{0, 1},
+		{1, 1},
+		{defaultUpstreamConns, defaultUpstreamConns},
+		{maxUpstreamConns, maxUpstreamConns},
+		{maxUpstreamConns + 100, maxUpstreamConns},
+	} {
+		if got := clampUpstreamConns(tc.in); got != tc.want {
+			t.Fatalf("clampUpstreamConns(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify ListenAndPrepare sets HTTP2.MaxConcurrentStreams.
+	certDir := t.TempDir()
+	certPath := filepath.Join(certDir, "server.crt")
+	keyPath := filepath.Join(certDir, "server.key")
+	if _, err := ensureSelfSignedCert(certPath, keyPath, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		remoteAddrs = make(map[string]int)
+		inFlight    atomic.Int64
+		maxInFlight atomic.Int64
+		h2Count     atomic.Int64
+	)
+	upstreamSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if r.ProtoMajor == 2 {
+			h2Count.Add(1)
+		}
+		mu.Lock()
+		remoteAddrs[r.RemoteAddr]++
+		mu.Unlock()
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	upstreamSrv.EnableHTTP2 = true
+	upstreamSrv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: serverMaxConcurrentStreams}
+	upstreamSrv.StartTLS()
+	defer upstreamSrv.Close()
+
+	const shardCount = 4
+	baseTr := upstreamSrv.Client().Transport.(*http.Transport)
+	pool := make([]*http.Transport, 0, shardCount)
+	for range shardCount {
+		tr := baseTr.Clone()
+		tr.ForceAttemptHTTP2 = true
+		tr.MaxIdleConns = 128
+		tr.MaxIdleConnsPerHost = 64
+		tr.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout: upstreamHTTP2SendPingTimeout,
+			PingTimeout:     upstreamHTTP2PingTimeout,
+		}
+		t.Cleanup(tr.CloseIdleConnections)
+		pool = append(pool, tr)
+	}
+
+	// Verify newUpstreamTransport defaults.
+	defaultTr := newUpstreamTransport("")
+	t.Cleanup(defaultTr.CloseIdleConnections)
+	if defaultTr.MaxIdleConns != 128 || defaultTr.MaxIdleConnsPerHost != 64 || defaultTr.ResponseHeaderTimeout != 300*time.Second {
+		t.Fatalf("unexpected default transport tuning: idle=%d idlePerHost=%d hdrTimeout=%s",
+			defaultTr.MaxIdleConns, defaultTr.MaxIdleConnsPerHost, defaultTr.ResponseHeaderTimeout)
+	}
+	if defaultTr.HTTP2 == nil || defaultTr.HTTP2.SendPingTimeout != upstreamHTTP2SendPingTimeout || defaultTr.HTTP2.PingTimeout != upstreamHTTP2PingTimeout {
+		t.Fatalf("unexpected default transport HTTP2 config: %+v", defaultTr.HTTP2)
+	}
+
+	srv := NewRelayServerWithLimits(t.Name(), 16<<20, time.Hour, 128, 32, pool[0], upstreamSrv.URL)
+	ln, httpSrv, err := srv.ListenAndPrepare("127.0.0.1:0", cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+	if httpSrv.HTTP2 == nil || httpSrv.HTTP2.MaxConcurrentStreams != serverMaxConcurrentStreams {
+		t.Fatalf("unexpected server HTTP2 config: %+v", httpSrv.HTTP2)
+	}
+
+	// Verify empty pool safety on setUpstreamPool and applyRelayLimits.
+	srv.setUpstreamPool(nil)
+	if len(srv.upstreamPool) != 0 || srv.upstreamTr != nil || srv.nextUpstreamTransport() != nil {
+		t.Fatalf("empty pool did not clear upstream transport cleanly")
+	}
+	srv.applyRelayLimits(relayLimits{maxInnerMB: 8, noDownlinkGzip: true, responseHeaderTimeout: 5 * time.Second})
+
+	// Install the 4-shard pool and verify applyRelayLimits hits every shard.
+	srv.setUpstreamPool(pool)
+	if len(srv.upstreamPool) != shardCount || srv.upstreamTr != pool[0] {
+		t.Fatalf("unexpected pool state: len=%d firstMatch=%t", len(srv.upstreamPool), srv.upstreamTr == pool[0])
+	}
+	srv.applyRelayLimits(relayLimits{maxInnerMB: 8, noDownlinkGzip: true, responseHeaderTimeout: 11 * time.Second})
+	for i, tr := range pool {
+		if tr.ResponseHeaderTimeout != 11*time.Second || !tr.DisableCompression ||
+			tr.MaxIdleConns != 4 || tr.MaxIdleConnsPerHost != 2 ||
+			tr.ReadBufferSize != 2048 || tr.WriteBufferSize != 2048 {
+			t.Fatalf("shard %d missing micro relay limits: hdr=%s disableGzip=%t idle=%d/%d buf=%d/%d",
+				i, tr.ResponseHeaderTimeout, tr.DisableCompression,
+				tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.ReadBufferSize, tr.WriteBufferSize)
+		}
+	}
+	// Restore normal limits for the 220-request concurrency test.
+	for _, tr := range pool {
+		tr.MaxIdleConns = 128
+		tr.MaxIdleConnsPerHost = 64
+		tr.ReadBufferSize = 0
+		tr.WriteBufferSize = 0
+	}
+	srv.applyRelayLimits(relayLimits{maxInnerMB: defaultMaxInnerMB, noDownlinkGzip: false, responseHeaderTimeout: defaultResponseHeaderTimeout})
+	for i, tr := range pool {
+		if tr.ResponseHeaderTimeout != 300*time.Second || tr.DisableCompression {
+			t.Fatalf("shard %d missing restored limits: hdr=%s disableGzip=%t",
+				i, tr.ResponseHeaderTimeout, tr.DisableCompression)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", srv.handleHealthz)
+	mux.HandleFunc("/v1/relay", srv.handleRelay)
+	relaySrv := httptest.NewUnstartedServer(mux)
+	relaySrv.EnableHTTP2 = true
+	relaySrv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: serverMaxConcurrentStreams}
+	relaySrv.StartTLS()
+	defer relaySrv.Close()
+
+	// Verify /healthz reports upstream_conns.
+	hzReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/healthz", nil)
+	hzReq.Header.Set("X-Relay-Auth", t.Name())
+	hzResp, err := relaySrv.Client().Do(hzReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hz map[string]any
+	if err := json.NewDecoder(hzResp.Body).Decode(&hz); err != nil {
+		hzResp.Body.Close()
+		t.Fatal(err)
+	}
+	hzResp.Body.Close()
+	if hz["upstream_conns"] != float64(shardCount) {
+		t.Fatalf("/healthz upstream_conns = %v, want %d", hz["upstream_conns"], shardCount)
+	}
+
+	frame := encodeTestFrame(t, http.MethodPost, "https://api.openai.com/v1/chat/completions", []byte(`{"msg":"pool-concurrency"}`), protocol.EncodeOptions{})
+
+	clientTr := relaySrv.Client().Transport.(*http.Transport).Clone()
+	clientTr.ForceAttemptHTTP2 = true
+	clientTr.MaxIdleConns = 64
+	clientTr.MaxIdleConnsPerHost = 64
+	t.Cleanup(clientTr.CloseIdleConnections)
+	client := &http.Client{Transport: clientTr, Timeout: 20 * time.Second}
+
+	// Warm up one HTTP/2 connection so the 220-request burst exercises
+	// MaxConcurrentStreams=1024 multiplexing rather than cold-dialing 220
+	// parallel TCP SYNs into Windows loopback's listen backlog.
+	warmReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/healthz", nil)
+	warmReq.Header.Set("X-Relay-Auth", t.Name())
+	warmResp, err := client.Do(warmReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, warmResp.Body)
+	warmResp.Body.Close()
+
+	const totalReqs = 220
+	var wg sync.WaitGroup
+	errCh := make(chan error, totalReqs)
+	for i := range totalReqs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req, err := http.NewRequest(http.MethodPost, relaySrv.URL+"/v1/relay", bytes.NewReader(frame))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			req.Header.Set("X-Relay-Auth", t.Name())
+			resp, err := client.Do(req)
+			if err != nil {
+				errCh <- fmt.Errorf("req %d: %w", idx, err)
+				return
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr != nil {
+				errCh <- fmt.Errorf("req %d read: %w", idx, readErr)
+				return
+			}
+			if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+				errCh <- fmt.Errorf("req %d status=%d body=%q", idx, resp.StatusCode, string(body))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if got := len(srv.reconstructSem); got != 0 {
+		t.Fatalf("leaked reconstructSem slots: %d", got)
+	}
+	if got := h2Count.Load(); got != totalReqs {
+		t.Fatalf("expected all %d upstream requests over HTTP/2, got %d", totalReqs, got)
+	}
+	mu.Lock()
+	distinctConns := len(remoteAddrs)
+	counts := make(map[string]int, len(remoteAddrs))
+	for k, v := range remoteAddrs {
+		counts[k] = v
+	}
+	mu.Unlock()
+	if distinctConns < shardCount {
+		t.Fatalf("expected requests distributed across >= %d distinct TCP connections, got %d (%v)", shardCount, distinctConns, counts)
+	}
+	t.Logf("220 concurrent H2 requests succeeded: distinctUpstreamConns=%d maxInFlight=%d counts=%v",
+		distinctConns, maxInFlight.Load(), counts)
+}
+
+type failingRoundTripper struct {
+	err error
+}
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+func TestServerRelayErrorHeaderOnUpstreamFailureAndStripping(t *testing.T) {
+	if got := sanitizeUpstreamErr(nil); got != "" {
+		t.Fatalf("sanitizeUpstreamErr(nil) = %q, want empty", got)
+	}
+
+	// (a) Upstream failure emits X-TokZip-Relay-Error: upstream-failed and logs
+	// sanitized concrete error messages without leaking URL query secrets.
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	cases := []struct {
+		name      string
+		err       error
+		wantLog   string
+		forbidLog []string
+	}{
+		{
+			name: "url-error-with-nested-url-secret",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://api.openai.com/v1/chat?key=SUPER_SECRET_TOKEN&alt=sse#frag",
+				Err: errors.New("dial failed: https://proxy.internal/api?token=INNER_SECRET_999"),
+			},
+			wantLog:   "dial failed",
+			forbidLog: []string{"SUPER_SECRET_TOKEN", "INNER_SECRET_999", "alt=sse", "#frag"},
+		},
+		{
+			name: "wrapped-relative-url-error",
+			err: fmt.Errorf("wrap: %w", &url.Error{
+				Op:  "Post",
+				URL: "/v1/stream?auth=REL_SECRET_777",
+				Err: io.EOF,
+			}),
+			wantLog:   "EOF",
+			forbidLog: []string{"REL_SECRET_777"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			tr := newUpstreamTransport("")
+			tr.RegisterProtocol("https", failingRoundTripper{err: tc.err})
+			t.Cleanup(tr.CloseIdleConnections)
+
+			srv := NewRelayServerWithLimits(t.Name(), 8<<20, time.Hour, 16, 1, tr, "")
+			req := relayRequest(t, http.MethodPost, []byte(`{"x":1}`), false)
+			rec := httptest.NewRecorder()
+			srv.handleRelay(rec, req)
+
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+			}
+			if got := rec.Header().Get("X-TokZip-Relay-Error"); got != "upstream-failed" {
+				t.Fatalf("X-TokZip-Relay-Error = %q, want %q", got, "upstream-failed")
+			}
+			if !strings.Contains(rec.Body.String(), "upstream request failed; outcome unknown") {
+				t.Fatalf("unexpected body: %q", rec.Body.String())
+			}
+			if len(srv.reconstructSem) != 0 {
+				t.Fatalf("leaked reconstructSem slot on upstream error")
+			}
+
+			logged := logBuf.String()
+			if !strings.Contains(logged, "[UPSTREAM-ERR]") || !strings.Contains(logged, tc.wantLog) {
+				t.Fatalf("expected [UPSTREAM-ERR] containing %q, got %q", tc.wantLog, logged)
+			}
+			for _, secret := range tc.forbidLog {
+				if strings.Contains(logged, secret) {
+					t.Fatalf("secret %q leaked in log: %q", secret, logged)
+				}
+			}
+		})
+	}
+
+	// (b) Upstream-injected X-TokZip-Relay-Error must be stripped on both 200 and origin 502.
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		body       string
+	}{
+		{name: "strip-on-200", statusCode: http.StatusOK, body: "upstream-ok"},
+		{name: "strip-on-origin-502", statusCode: http.StatusBadGateway, body: "origin-502"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, relay := localRelay(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("X-TokZip-Relay-Error", "upstream-failed")
+				w.Header().Set("X-Upstream-Kept", "yes")
+				w.WriteHeader(tc.statusCode)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			resp := postRelayFrame(t, relay, relayRequest(t, http.MethodPost, []byte(`{}`), false))
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.statusCode || string(body) != tc.body {
+				t.Fatalf("status=%d body=%q, want %d %q", resp.StatusCode, string(body), tc.statusCode, tc.body)
+			}
+			if got := resp.Header.Get("X-TokZip-Relay-Error"); got != "" {
+				t.Fatalf("spoofed X-TokZip-Relay-Error leaked: %q", got)
+			}
+			if got := resp.Header.Get("X-Upstream-Kept"); got != "yes" {
+				t.Fatalf("ordinary upstream header missing: %q", got)
+			}
+		})
 	}
 }

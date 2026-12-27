@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -919,4 +920,580 @@ func TestCircuitBreakerFailoverToPublicDefaultOnly(test *testing.T) {
 	if fb := noBBApp.fallbackRelayFor(noBBApp.relays[0], netdetect.ModeSatellite, time.Now()); fb == nil || fb.profile.Name != "hk-sat" {
 		test.Fatalf("expected hk-sat fallback in satellite mode, got %v", fb)
 	}
+}
+
+func TestOrderedMultiDefaultRelayFailoverChain(test *testing.T) {
+	override := filepath.Join(test.TempDir(), "mode.override")
+	if err := os.WriteFile(override, []byte("broadband-dedup"), 0o600); err != nil {
+		test.Fatal(err)
+	}
+	app := NewClientApp(Config{
+		OverridePath:      override,
+		UpstreamSOCKS5:    "direct",
+		BroadbandMinBytes: 1,
+		AutoBroadband:     true,
+		Relays: []RelayProfile{
+			{
+				Name:           "hk-207-bigmem",
+				MatchHosts:     []string{"154.40.58.116", "sg2.example.test"},
+				RelayURL:       "https://bigmem.invalid/v1/relay",
+				BroadbandDedup: true,
+				Default:        true,
+			},
+			{
+				Name:           "hk-cn2",
+				MatchHosts:     []string{},
+				RelayURL:       "https://cn2.invalid/v1/relay",
+				BroadbandDedup: true,
+				Default:        true,
+			},
+			{
+				Name:           "aws-sg",
+				MatchHosts:     []string{"sg2.example.test"},
+				RelayURL:       "https://aws.invalid/v1/relay",
+				BroadbandDedup: true,
+				NodeBound:      true,
+				Default:        false,
+			},
+		},
+	}, nil)
+	bigmem, cn2, awsSG := app.relays[0], app.relays[1], app.relays[2]
+
+	if app.defaultRelay != bigmem {
+		test.Fatalf("expected first public default relay hk-207-bigmem, got %v", app.defaultRelay)
+	}
+
+	// Unmatched host and sg2 host both route to hk-207-bigmem (avoiding aws-sg and hk-cn2).
+	for _, host := range []string{"unknown-node.example.test", "154.40.58.116", "sg2.example.test"} {
+		app.setActiveProxyHost(host)
+		mode, rel := app.selectRoute(netdetect.Status{Override: "auto", EffectiveMode: netdetect.ModeBypass})
+		if mode != netdetect.ModeBroadbandDedup || rel != bigmem {
+			test.Fatalf("host %q (auto broadband): got %s/%v, want broadband-dedup/hk-207-bigmem", host, mode, rel)
+		}
+		modeM, relM := app.selectRoute(netdetect.Status{Override: "auto", EffectiveMode: netdetect.ModeMetered})
+		if modeM != netdetect.ModeMetered || relM != bigmem {
+			test.Fatalf("host %q (metered): got %s/%v, want metered/hk-207-bigmem", host, modeM, relM)
+		}
+	}
+
+	var bigHits, cn2Hits, awsHits, directHits atomic.Int64
+	var bigDown, cn2Down atomic.Bool
+	attachRelayTransport(bigmem, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		bigHits.Add(1)
+		if bigDown.Load() {
+			return dialRefusedRoundTrip("bigmem unreachable")(req)
+		}
+		if req.Body != nil {
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+		}
+		reply := httptest.NewRecorder()
+		reply.WriteString("via-bigmem")
+		return reply.Result(), nil
+	}))
+	attachRelayTransport(cn2, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		cn2Hits.Add(1)
+		if cn2Down.Load() {
+			return dialRefusedRoundTrip("cn2 unreachable")(req)
+		}
+		if req.Body != nil {
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+		}
+		reply := httptest.NewRecorder()
+		reply.WriteString("via-cn2")
+		return reply.Result(), nil
+	}))
+	attachRelayTransport(awsSG, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		awsHits.Add(1)
+		reply := httptest.NewRecorder()
+		reply.WriteString("via-aws")
+		return reply.Result(), nil
+	}))
+	for _, c := range app.directClients {
+		c.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			directHits.Add(1)
+			reply := httptest.NewRecorder()
+			reply.WriteString("via-direct")
+			return reply.Result(), nil
+		})
+	}
+
+	doReq := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.handleInterceptedHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"msg":"swarm"}`)), "origin.test")
+		return rec
+	}
+
+	// 1. Healthy primary: routes to hk-207-bigmem.
+	app.setActiveProxyHost("154.40.58.116")
+	if rec := doReq(); rec.Code != http.StatusOK || rec.Body.String() != "via-bigmem" {
+		test.Fatalf("healthy primary: got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 2. Primary hk-207-bigmem fails 3x -> seamless single-request failover to secondary default hk-cn2 (0 fail-open).
+	bigDown.Store(true)
+	for i := 1; i <= 3; i++ {
+		rec := doReq()
+		if rec.Code != http.StatusOK || rec.Body.String() != "via-cn2" {
+			test.Fatalf("failover %d: got %d %q, want 200 via-cn2", i, rec.Code, rec.Body.String())
+		}
+		if last := app.history[len(app.history)-1]; last.Via != "relay:hk-cn2" {
+			test.Fatalf("failover %d: via=%q, want relay:hk-cn2", i, last.Via)
+		}
+	}
+	if app.failOpenReqs.Load() != 0 || directHits.Load() != 0 || awsHits.Load() != 0 {
+		test.Fatalf("unexpected fail-open or aws hits: failOpen=%d direct=%d aws=%d", app.failOpenReqs.Load(), directHits.Load(), awsHits.Load())
+	}
+	snap := app.statsSnapshot(10)
+	if snap["active_relay"] != "hk-cn2" || snap["relay_healthy"] != true || snap["circuit_failover_active"] != true || snap["circuit_open_rem_sec"].(int64) != 0 {
+		test.Fatalf("unexpected failover statsSnapshot: %+v", snap)
+	}
+
+	// 3. 4th request skips circuit-open hk-207-bigmem and goes straight to hk-cn2.
+	prevBig := bigHits.Load()
+	if rec := doReq(); rec.Code != http.StatusOK || rec.Body.String() != "via-cn2" || bigHits.Load() != prevBig {
+		test.Fatalf("while open: code=%d body=%q bigHits=%d->%d", rec.Code, rec.Body.String(), prevBig, bigHits.Load())
+	}
+
+	// 4. Secondary hk-cn2 ALSO fails -> falls open to direct 10808 and NEVER dials aws-sg.
+	cn2Down.Store(true)
+	for i := 1; i <= 3; i++ {
+		rec := doReq()
+		if rec.Code != http.StatusOK || rec.Body.String() != "via-direct" {
+			test.Fatalf("double-down %d: got %d %q, want 200 via-direct", i, rec.Code, rec.Body.String())
+		}
+	}
+	if awsHits.Load() != 0 {
+		test.Fatalf("node-bound aws-sg must never be dialed as fallback, got %d hits", awsHits.Load())
+	}
+	// Both defaults open -> direct-bypass without dialing any relay.
+	prevBig, prevCN2 := bigHits.Load(), cn2Hits.Load()
+	if rec := doReq(); rec.Code != http.StatusOK || rec.Body.String() != "via-direct" || bigHits.Load() != prevBig || cn2Hits.Load() != prevCN2 || awsHits.Load() != 0 {
+		test.Fatalf("both open: expected direct-bypass with 0 relay hits, got %d %q big=%d->%d cn2=%d->%d aws=%d",
+			rec.Code, rec.Body.String(), prevBig, bigHits.Load(), prevCN2, cn2Hits.Load(), awsHits.Load())
+	}
+	if last := app.history[len(app.history)-1]; last.Via != "direct-bypass" {
+		test.Fatalf("both open: via=%q, want direct-bypass", last.Via)
+	}
+
+	// 5. Primary circuit expires and recovers -> traffic returns to hk-207-bigmem.
+	bigDown.Store(false)
+	bigmem.circuitUntil.Store(time.Now().Add(-time.Second).UnixNano())
+	if rec := doReq(); rec.Code != http.StatusOK || rec.Body.String() != "via-bigmem" {
+		test.Fatalf("recovery: got %d %q, want 200 via-bigmem", rec.Code, rec.Body.String())
+	}
+
+	// 6. NodeBound+Default relay is never chosen as defaultRelay or fallback; BroadbandDedup=false secondary skipped on broadband.
+	guardedApp := NewClientApp(Config{
+		OverridePath:   override,
+		UpstreamSOCKS5: "direct",
+		Relays: []RelayProfile{
+			{Name: "bad-nodebound", RelayURL: "https://nb.invalid/v1/relay", BroadbandDedup: true, NodeBound: true, Default: true},
+			{Name: "bigmem", RelayURL: "https://big.invalid/v1/relay", BroadbandDedup: true, Default: true},
+			{Name: "sat-only-backup", RelayURL: "https://sat.invalid/v1/relay", BroadbandDedup: false, Default: true},
+		},
+	}, nil)
+	if guardedApp.defaultRelay == nil || guardedApp.defaultRelay.profile.Name != "bigmem" {
+		test.Fatalf("expected non-NodeBound bigmem as defaultRelay, got %v", guardedApp.defaultRelay)
+	}
+	if fb := guardedApp.fallbackRelayFor(guardedApp.defaultRelay, netdetect.ModeBroadbandDedup, time.Now()); fb != nil {
+		test.Fatalf("expected nil broadband fallback when secondary lacks BroadbandDedup, got %s", fb.profile.Name)
+	}
+	if fb := guardedApp.fallbackRelayFor(guardedApp.defaultRelay, netdetect.ModeSatellite, time.Now()); fb == nil || fb.profile.Name != "sat-only-backup" {
+		test.Fatalf("expected sat-only-backup in satellite mode, got %v", fb)
+	}
+}
+
+func TestBroadbandRuntimeCircuitBreakerAndEarlyRecovery(test *testing.T) {
+	newModeApp := func(mode string, relayURL string) *ClientApp {
+		test.Helper()
+		override := filepath.Join(test.TempDir(), "mode.override")
+		if err := os.WriteFile(override, []byte(mode), 0o600); err != nil {
+			test.Fatal(err)
+		}
+		if relayURL == "" {
+			relayURL = "https://relay.test/v1/relay"
+		}
+		return NewClientApp(Config{
+			OverridePath:      override,
+			UpstreamSOCKS5:    "direct",
+			BroadbandMinBytes: 1,
+			RelayURL:          relayURL,
+			Relays: []RelayProfile{
+				{
+					Name:           "hk-primary",
+					RelayURL:       relayURL,
+					BroadbandDedup: true,
+					Default:        true,
+				},
+			},
+		}, nil)
+	}
+
+	postWriteEOF := func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		if _, err := io.Copy(io.Discard, req.Body); err != nil {
+			test.Fatal(err)
+		}
+		if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{})
+		}
+		return nil, io.ErrUnexpectedEOF
+	}
+
+	statusReply := func(code int, relayErrHeader string, body string) roundTripFunc {
+		return func(req *http.Request) (*http.Response, error) {
+			if req.Body != nil {
+				_, _ = io.Copy(io.Discard, req.Body)
+				_ = req.Body.Close()
+			}
+			reply := httptest.NewRecorder()
+			if relayErrHeader != "" {
+				reply.Header().Set("X-TokZip-Relay-Error", relayErrHeader)
+			}
+			reply.WriteHeader(code)
+			_, _ = reply.WriteString(body)
+			return reply.Result(), nil
+		}
+	}
+
+	doReq := func(app *ClientApp) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.handleInterceptedHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"msg":"x"}`)), "origin.test")
+		return rec
+	}
+
+	// 1a. In broadband-dedup, 5 consecutive post-write EOFs trip ~30s breaker -> next request falls back to direct-bypass.
+	test.Run("broadband post-write EOF trips breaker and falls back to direct-bypass", func(test *testing.T) {
+		app := newModeApp("broadband-dedup", "")
+		var relayHits, directHits atomic.Int64
+		attachRelayTransport(app.defaultRelay, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			relayHits.Add(1)
+			return postWriteEOF(req)
+		}))
+		for _, c := range app.directClients {
+			c.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				directHits.Add(1)
+				reply := httptest.NewRecorder()
+				_, _ = reply.WriteString("via-direct")
+				return reply.Result(), nil
+			})
+		}
+
+		for i := 1; i <= 5; i++ {
+			rec := doReq(app)
+			if rec.Code != http.StatusBadGateway {
+				test.Fatalf("EOF %d: got %d, want 502", i, rec.Code)
+			}
+			if i < 5 {
+				if app.defaultRelay.circuitUntil.Load() != 0 || int(app.defaultRelay.runtimeFailures.Load()) != i {
+					test.Fatalf("EOF %d: until=%d runtime=%d want 0/%d", i, app.defaultRelay.circuitUntil.Load(), app.defaultRelay.runtimeFailures.Load(), i)
+				}
+			} else {
+				rem := time.Until(time.Unix(0, app.defaultRelay.circuitUntil.Load()))
+				if rem <= 25*time.Second || rem > 31*time.Second {
+					test.Fatalf("expected runtime circuit open ~30s, got %v", rem)
+				}
+				if app.defaultRelay.runtimeFailures.Load() != 0 {
+					test.Fatalf("expected runtimeFailures reset on trip, got %d", app.defaultRelay.runtimeFailures.Load())
+				}
+			}
+		}
+		if directHits.Load() != 0 {
+			test.Fatalf("post-write EOF must never replay direct, got %d direct hits", directHits.Load())
+		}
+		snap := app.statsSnapshot(10)
+		if snap["relay_healthy"] != false || snap["circuit_open_rem_sec"].(int64) <= 0 {
+			test.Fatalf("expected unhealthy snapshot with positive circuit_open_rem_sec, got %+v", snap)
+		}
+
+		// 6th request bypasses relay cleanly without looping 502.
+		prevRelay := relayHits.Load()
+		rec := doReq(app)
+		if rec.Code != http.StatusOK || rec.Body.String() != "via-direct" || relayHits.Load() != prevRelay {
+			test.Fatalf("open circuit: got %d %q relayHits=%d->%d", rec.Code, rec.Body.String(), prevRelay, relayHits.Load())
+		}
+		if last := app.history[len(app.history)-1]; last.Via != "direct-bypass" {
+			test.Fatalf("open circuit: expected via=direct-bypass, got %q", last.Via)
+		}
+	})
+
+	// 1b. In broadband-dedup, 5 consecutive ResponseHeaderTimeouts trip ~30s breaker.
+	test.Run("broadband ResponseHeaderTimeout trips breaker", func(test *testing.T) {
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			time.Sleep(150 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer slowSrv.Close()
+		app := newModeApp("broadband-dedup", slowSrv.URL+"/v1/relay")
+		tr := &http.Transport{ResponseHeaderTimeout: 35 * time.Millisecond}
+		defer tr.CloseIdleConnections()
+		attachRelayTransport(app.defaultRelay, tr)
+		for _, c := range app.directClients {
+			c.Transport = statusReply(http.StatusOK, "", "direct-after-timeout")
+		}
+		for i := 1; i <= 5; i++ {
+			if rec := doReq(app); rec.Code != http.StatusBadGateway {
+				test.Fatalf("timeout %d: got %d, want 502", i, rec.Code)
+			}
+		}
+		rem := time.Until(time.Unix(0, app.defaultRelay.circuitUntil.Load()))
+		if rem <= 25*time.Second || rem > 31*time.Second {
+			test.Fatalf("expected ~30s breaker after 5 timeouts, got %v", rem)
+		}
+		rec := doReq(app)
+		if rec.Code != http.StatusOK || rec.Body.String() != "direct-after-timeout" {
+			test.Fatalf("expected direct-bypass after timeout trip, got %d %q", rec.Code, rec.Body.String())
+		}
+	})
+
+	// 1c. Relay 502/503/504 WITH X-TokZip-Relay-Error trip ~30s breaker and strip X-TokZip-Relay-Error.
+	test.Run("broadband relay marked 502 503 504 trip breaker and strip header", func(test *testing.T) {
+		app := newModeApp("broadband-dedup", "")
+		seq := []struct {
+			code   int
+			header string
+		}{
+			{http.StatusBadGateway, "upstream-failed"},
+			{http.StatusServiceUnavailable, "relay-overloaded"},
+			{http.StatusGatewayTimeout, "relay-timeout"},
+			{http.StatusBadGateway, "upstream-failed"},
+			{http.StatusServiceUnavailable, "relay-overloaded"},
+		}
+		var idx atomic.Int32
+		attachRelayTransport(app.defaultRelay, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			item := seq[int(idx.Add(1)-1)%len(seq)]
+			return statusReply(item.code, item.header, "relay-err")(req)
+		}))
+		for _, c := range app.directClients {
+			c.Transport = statusReply(http.StatusOK, "", "bypass-ok")
+		}
+		for i, want := range seq {
+			rec := doReq(app)
+			if rec.Code != want.code {
+				test.Fatalf("step %d: status=%d want %d", i+1, rec.Code, want.code)
+			}
+			if got := rec.Header().Get("X-TokZip-Relay-Error"); got != "" {
+				test.Fatalf("step %d: X-TokZip-Relay-Error leaked to client: %q", i+1, got)
+			}
+		}
+		rem := time.Until(time.Unix(0, app.defaultRelay.circuitUntil.Load()))
+		if rem <= 25*time.Second || rem > 31*time.Second {
+			test.Fatalf("expected ~30s breaker after 5 relay 5xx, got %v", rem)
+		}
+		rec := doReq(app)
+		if rec.Code != http.StatusOK || rec.Body.String() != "bypass-ok" {
+			test.Fatalf("expected direct-bypass after 5xx trip, got %d %q", rec.Code, rec.Body.String())
+		}
+	})
+
+	// 2. 429 / 400 / plain 500 / plain 502 reset streak and never increment; context.Canceled never increments.
+	test.Run("non-relay statuses reset streak and context.Canceled ignored", func(test *testing.T) {
+		app := newModeApp("broadband-dedup", "")
+		for _, tc := range []struct {
+			name string
+			code int
+		}{
+			{"429", http.StatusTooManyRequests},
+			{"400", http.StatusBadRequest},
+			{"plain-500", http.StatusInternalServerError},
+			{"plain-502", http.StatusBadGateway},
+			{"plain-503", http.StatusServiceUnavailable},
+			{"plain-504", http.StatusGatewayTimeout},
+		} {
+			attachRelayTransport(app.defaultRelay, statusReply(http.StatusBadGateway, "upstream-failed", "relay-502"))
+			for i := 0; i < 4; i++ {
+				_ = doReq(app)
+			}
+			if got := app.defaultRelay.runtimeFailures.Load(); got != 4 {
+				test.Fatalf("%s setup: runtimeFailures=%d want 4", tc.name, got)
+			}
+			attachRelayTransport(app.defaultRelay, statusReply(tc.code, "", "origin-status"))
+			rec := doReq(app)
+			if rec.Code != tc.code {
+				test.Fatalf("%s: got %d, want %d", tc.name, rec.Code, tc.code)
+			}
+			if app.defaultRelay.runtimeFailures.Load() != 0 || app.defaultRelay.circuitUntil.Load() != 0 {
+				test.Fatalf("%s must reset runtimeFailures and keep breaker closed: rf=%d until=%d",
+					tc.name, app.defaultRelay.runtimeFailures.Load(), app.defaultRelay.circuitUntil.Load())
+			}
+		}
+
+		// Client context.Canceled must not increment runtimeFailures or open breaker.
+		attachRelayTransport(app.defaultRelay, statusReply(http.StatusBadGateway, "upstream-failed", "relay-502"))
+		for i := 0; i < 2; i++ {
+			_ = doReq(app)
+		}
+		ctx, cancel := context.WithCancel(test.Context())
+		cancel()
+		attachRelayTransport(app.defaultRelay, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, context.Canceled
+		}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"msg":"cancel"}`)).WithContext(ctx)
+		app.handleInterceptedHTTP(rec, req, "origin.test")
+		if app.defaultRelay.runtimeFailures.Load() != 2 || app.defaultRelay.circuitUntil.Load() != 0 {
+			test.Fatalf("context.Canceled changed runtime breaker state: rf=%d until=%d",
+				app.defaultRelay.runtimeFailures.Load(), app.defaultRelay.circuitUntil.Load())
+		}
+	})
+
+	// 2b. Fallback relay returning relay-502 counts against fallback's runtimeFailures (not prematurely reset).
+	test.Run("fallback relay runtime 502 counted without premature recordSuccess", func(test *testing.T) {
+		override := filepath.Join(test.TempDir(), "mode.override")
+		if err := os.WriteFile(override, []byte("broadband-dedup"), 0o600); err != nil {
+			test.Fatal(err)
+		}
+		app := NewClientApp(Config{
+			OverridePath:      override,
+			UpstreamSOCKS5:    "direct",
+			BroadbandMinBytes: 1,
+			Relays: []RelayProfile{
+				{Name: "primary", MatchHosts: []string{"p.example.test"}, RelayURL: "https://p.invalid/v1/relay", BroadbandDedup: true},
+				{Name: "backup", RelayURL: "https://b.invalid/v1/relay", BroadbandDedup: true, Default: true},
+			},
+		}, nil)
+		app.setActiveProxyHost("p.example.test")
+		attachRelayTransport(app.relays[0], dialRefusedRoundTrip("primary down"))
+		attachRelayTransport(app.relays[1], statusReply(http.StatusBadGateway, "upstream-failed", "backup-relay-502"))
+		rec := doReq(app)
+		if rec.Code != http.StatusBadGateway {
+			test.Fatalf("got %d, want 502", rec.Code)
+		}
+		if app.relays[1].runtimeFailures.Load() != 1 {
+			test.Fatalf("expected backup runtimeFailures=1, got %d", app.relays[1].runtimeFailures.Load())
+		}
+	})
+
+	// 3. In satellite and metered modes, 6 consecutive post-write EOFs or relay-502s NEVER trip circuit breaker or fail open.
+	for _, mode := range []string{"satellite", "metered"} {
+		for _, kind := range []string{"post-write-eof", "relay-502"} {
+			test.Run(mode+" never trips on "+kind, func(test *testing.T) {
+				app := newModeApp(mode, "")
+				var directHits atomic.Int64
+				if kind == "post-write-eof" {
+					attachRelayTransport(app.defaultRelay, roundTripFunc(postWriteEOF))
+				} else {
+					attachRelayTransport(app.defaultRelay, statusReply(http.StatusBadGateway, "upstream-failed", "relay-502"))
+				}
+				for _, c := range app.directClients {
+					c.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						directHits.Add(1)
+						return nil, errors.New("unexpected direct call")
+					})
+				}
+				for i := 1; i <= 6; i++ {
+					rec := doReq(app)
+					if rec.Code != http.StatusBadGateway {
+						test.Fatalf("%s %s %d: got %d, want 502", mode, kind, i, rec.Code)
+					}
+					if app.defaultRelay.circuitUntil.Load() != 0 || app.defaultRelay.runtimeFailures.Load() != 0 {
+						test.Fatalf("%s %s %d: tripped or incremented runtime breaker (until=%d rf=%d)",
+							mode, kind, i, app.defaultRelay.circuitUntil.Load(), app.defaultRelay.runtimeFailures.Load())
+					}
+				}
+				if directHits.Load() != 0 || app.failOpenReqs.Load() != 0 {
+					test.Fatalf("%s %s failed open: direct=%d failOpen=%d", mode, kind, directHits.Load(), app.failOpenReqs.Load())
+				}
+			})
+		}
+	}
+
+	// 4. Early /healthz recovery clears open circuit only when ok=true and latency <= 3000ms.
+	test.Run("early healthz recovery clears circuit only when healthy and fast", func(test *testing.T) {
+		var mode atomic.Int32 // 0=fail 500, 1=ok=false, 2=slow >3000ms, 3=fast ok=true
+		hzSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch mode.Load() {
+			case 0:
+				http.Error(w, "down", http.StatusInternalServerError)
+			case 1:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":false}`))
+			case 2:
+				time.Sleep(3150 * time.Millisecond)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}
+		}))
+		defer hzSrv.Close()
+
+		app := newModeApp("broadband-dedup", hzSrv.URL+"/v1/relay")
+		var relayOK atomic.Bool
+		relayTr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/healthz" {
+				return hzSrv.Client().Transport.RoundTrip(req)
+			}
+			if !relayOK.Load() {
+				return statusReply(http.StatusBadGateway, "upstream-failed", "relay-502")(req)
+			}
+			return statusReply(http.StatusOK, "", "via-relay")(req)
+		})
+		attachRelayTransport(app.defaultRelay, relayTr)
+		for _, c := range app.directClients {
+			c.Transport = statusReply(http.StatusOK, "", "via-direct")
+		}
+
+		// Trip circuit open.
+		for i := 0; i < 5; i++ {
+			_ = doReq(app)
+		}
+		if !app.defaultRelay.isCircuitOpen(time.Now()) {
+			test.Fatal("expected circuit open after 5 relay-502s")
+		}
+
+		// Failing HTTP 500 /healthz must NOT clear circuit.
+		mode.Store(0)
+		item := app.probeOneRelayHealth(test.Context(), 0, app.defaultRelay)
+		if item.OK || !app.defaultRelay.isCircuitOpen(time.Now()) {
+			test.Fatalf("500 /healthz should not clear circuit: item=%+v open=%v", item, app.defaultRelay.isCircuitOpen(time.Now()))
+		}
+
+		// ok=false /healthz must NOT clear circuit.
+		mode.Store(1)
+		item = app.probeOneRelayHealth(test.Context(), 0, app.defaultRelay)
+		if item.OK || !app.defaultRelay.isCircuitOpen(time.Now()) {
+			test.Fatalf("ok=false /healthz should not clear circuit: item=%+v open=%v", item, app.defaultRelay.isCircuitOpen(time.Now()))
+		}
+
+		// Slow (>3000ms) ok=true /healthz must NOT clear circuit.
+		mode.Store(2)
+		item = app.probeOneRelayHealth(test.Context(), 0, app.defaultRelay)
+		if !item.OK || item.LatencyMs <= AutoBroadbandRecoverLatencyMs || !app.defaultRelay.isCircuitOpen(time.Now()) {
+			test.Fatalf("slow /healthz should not clear circuit: item=%+v open=%v", item, app.defaultRelay.isCircuitOpen(time.Now()))
+		}
+
+		// Fast ok=true /healthz started BEFORE circuitOpenedAt must NOT clear the newly opened circuit.
+		mode.Store(3)
+		relayOK.Store(true)
+		app.defaultRelay.circuitOpenedAt.Store(time.Now().Add(time.Minute).UnixNano())
+		item = app.probeOneRelayHealth(test.Context(), 0, app.defaultRelay)
+		if !item.OK || !app.defaultRelay.isCircuitOpen(time.Now()) {
+			test.Fatalf("stale in-flight /healthz probe must not clear newer circuit: item=%+v open=%v", item, app.defaultRelay.isCircuitOpen(time.Now()))
+		}
+
+		// Fast ok=true /healthz started AFTER circuitOpenedAt clears circuit immediately -> traffic returns to relay.
+		app.defaultRelay.circuitOpenedAt.Store(time.Now().Add(-time.Second).UnixNano())
+		app.defaultRelay.consecFailures.Store(2)
+		app.defaultRelay.runtimeFailures.Store(3)
+		item = app.probeOneRelayHealth(test.Context(), 0, app.defaultRelay)
+		if !item.OK || item.LatencyMs > AutoBroadbandRecoverLatencyMs {
+			test.Fatalf("expected fast ok healthz, got %+v", item)
+		}
+		if app.defaultRelay.isCircuitOpen(time.Now()) || app.defaultRelay.consecFailures.Load() != 0 || app.defaultRelay.runtimeFailures.Load() != 0 {
+			test.Fatalf("fast /healthz failed to fully clear circuit: until=%d consec=%d rf=%d",
+				app.defaultRelay.circuitUntil.Load(), app.defaultRelay.consecFailures.Load(), app.defaultRelay.runtimeFailures.Load())
+		}
+		rec := doReq(app)
+		if rec.Code != http.StatusOK || rec.Body.String() != "via-relay" {
+			test.Fatalf("expected traffic back on relay after early recovery, got %d %q", rec.Code, rec.Body.String())
+		}
+		if last := app.history[len(app.history)-1]; last.Via != "relay:hk-primary" {
+			test.Fatalf("expected via=relay:hk-primary after recovery, got %q", last.Via)
+		}
+	})
 }

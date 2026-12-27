@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -164,7 +165,7 @@ func (a *ClientApp) probeOneRelayHealthWithProxy(parentCtx context.Context, idx 
 		return item
 	}
 
-	ctx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, AutoBroadbandProbeTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, hzURL, nil)
@@ -176,6 +177,7 @@ func (a *ClientApp) probeOneRelayHealthWithProxy(parentCtx context.Context, idx 
 		req.Header.Set("X-Relay-Auth", rt.profile.RelayPSK)
 	}
 
+	probeStarted := time.Now().UnixNano()
 	t0 := time.Now()
 	resp, err := client.Do(req)
 	item.LatencyMs = max0(time.Since(t0).Milliseconds())
@@ -216,6 +218,9 @@ func (a *ClientApp) probeOneRelayHealthWithProxy(parentCtx context.Context, idx 
 	item.RecipesCached = payload.RecipesCached
 	if !payload.OK {
 		item.Error = "relay reported ok=false"
+	} else if item.LatencyMs <= AutoBroadbandRecoverLatencyMs && rt.isCircuitOpen(time.Now()) && rt.circuitOpenedAt.Load() <= probeStarted {
+		rt.clearCircuit()
+		log.Printf("[CIRCUIT] relay=%s recovered early via /healthz (%dms)", name, item.LatencyMs)
 	}
 	return item
 }

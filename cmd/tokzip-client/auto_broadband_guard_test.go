@@ -117,38 +117,55 @@ func TestAutoBroadbandGuardHysteresisAndScope(test *testing.T) {
 	autoBypass := netdetect.Status{Override: "auto", EffectiveMode: netdetect.ModeBypass}
 	now := time.Now()
 
-	// 1 slow probe: no flapping yet.
-	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 1800}, now)
+	// Probes at 1850ms are well below the 5000ms degrade threshold and must NOT degrade.
+	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 1850}, now)
+	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 1850}, now.Add(time.Second))
+	if m, r := app.selectRoute(autoBypass); m != netdetect.ModeBroadbandDedup || r != hkRelay {
+		test.Fatalf("1850ms probes should not degrade, got %s/%v", m, r)
+	}
+
+	// 1 slow probe (5200ms): no flapping yet.
+	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 5200}, now.Add(2*time.Second))
 	if m, r := app.selectRoute(autoBypass); m != netdetect.ModeBroadbandDedup || r != hkRelay {
 		test.Fatalf("1st slow probe should not degrade, got %s/%v", m, r)
 	}
 
-	// 2nd consecutive slow probe: auto-bypass engages.
-	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 1850}, now.Add(time.Second))
+	// 2nd consecutive slow probe (5300ms): auto-bypass engages.
+	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 5300}, now.Add(3*time.Second))
 	if m, r := app.selectRoute(autoBypass); m != netdetect.ModeBypass || r != nil {
 		test.Fatalf("2nd slow probe should degrade to bypass, got %s/%v", m, r)
 	}
+	if suppressed, reason, latency := app.autoBroadbandSuppressed(now.Add(3 * time.Second)); !suppressed || !strings.Contains(reason, "5300ms") || latency != 5300 {
+		test.Fatalf("unexpected degraded guard state: suppressed=%v reason=%q latency=%d", suppressed, reason, latency)
+	}
 	snap := app.statsSnapshot(0)
-	if snap["auto_broadband_degraded"] != true || !strings.Contains(snap["auto_broadband_reason"].(string), "1850ms") {
-		test.Fatalf("unexpected degraded statsSnapshot: %+v", snap)
+	if app.isAutoBroadbandCandidate(app.detector.Status()) {
+		if snap["auto_broadband_degraded"] != true || !strings.Contains(snap["auto_broadband_reason"].(string), "5300ms") {
+			test.Fatalf("unexpected degraded statsSnapshot: %+v", snap)
+		}
+	} else if snap["auto_broadband_degraded"] != false {
+		test.Fatalf("non-bypass host should not report auto_broadband_degraded=true: %+v", snap)
 	}
 
-	// Deadband probe (1100ms): keep degraded state unchanged.
-	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 1100}, now.Add(2*time.Second))
+	// Deadband probe (4000ms, between 3000ms recover and 5000ms degrade): keep degraded state unchanged.
+	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 4000}, now.Add(4*time.Second))
 	if m, r := app.selectRoute(autoBypass); m != netdetect.ModeBypass || r != nil {
 		test.Fatalf("deadband probe should stay degraded, got %s/%v", m, r)
 	}
 
-	// 1 fast probe: do not recover yet.
-	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 200}, now.Add(3*time.Second))
+	// 1 fast probe (2500ms <= 3000ms): do not recover yet.
+	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 2500}, now.Add(5*time.Second))
 	if m, r := app.selectRoute(autoBypass); m != netdetect.ModeBypass || r != nil {
 		test.Fatalf("1st fast probe should not recover yet, got %s/%v", m, r)
 	}
 
-	// 2nd consecutive fast probe: auto-recover back to broadband-dedup.
-	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 250}, now.Add(4*time.Second))
+	// 2nd consecutive fast probe (2800ms <= 3000ms): auto-recover back to broadband-dedup.
+	app.observeAutoBroadbandHealth(hkRelay, RelayHealthItem{Name: "hk-cn2", OK: true, LatencyMs: 2800}, now.Add(6*time.Second))
 	if m, r := app.selectRoute(autoBypass); m != netdetect.ModeBroadbandDedup || r != hkRelay {
 		test.Fatalf("2nd fast probe should recover, got %s/%v", m, r)
+	}
+	if suppressed, reason, _ := app.autoBroadbandSuppressed(now.Add(6 * time.Second)); suppressed || reason != "" {
+		test.Fatalf("expected cleared degraded state after recovery, got suppressed=%v reason=%q", suppressed, reason)
 	}
 	snap = app.statsSnapshot(0)
 	if snap["auto_broadband_degraded"] != false || snap["auto_broadband_reason"] != "" {

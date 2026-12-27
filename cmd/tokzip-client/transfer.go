@@ -281,7 +281,7 @@ func forwardResponse(writer http.ResponseWriter, response *http.Response, method
 	}
 	for name, values := range response.Header {
 		switch strings.ToLower(name) {
-		case "connection", "transfer-encoding", "x-relay-encoding", "x-tokzip-missing", "x-tokzip-bypass", "x-tokzip-frame":
+		case "connection", "transfer-encoding", "x-relay-encoding", "x-tokzip-missing", "x-tokzip-bypass", "x-tokzip-frame", "x-tokzip-relay-error":
 			continue
 		case "content-length":
 			if compressed {

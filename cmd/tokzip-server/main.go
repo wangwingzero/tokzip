@@ -27,6 +27,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,8 +44,23 @@ var Version = "dev"
 
 const (
 	defaultMaxInnerMB            = 128
-	defaultResponseHeaderTimeout = 180 * time.Second
+	defaultResponseHeaderTimeout = 300 * time.Second
+	defaultUpstreamConns         = 16
+	maxUpstreamConns             = 64
+	upstreamHTTP2SendPingTimeout = 20 * time.Second
+	upstreamHTTP2PingTimeout     = 10 * time.Second
+	serverMaxConcurrentStreams   = 1024
 )
+
+func clampUpstreamConns(n int) int {
+	if n < 1 {
+		return 1
+	}
+	if n > maxUpstreamConns {
+		return maxUpstreamConns
+	}
+	return n
+}
 
 type relayLimits struct {
 	maxInnerMB            int
@@ -72,18 +89,38 @@ func (limits relayLimits) validate() error {
 func (server *Server) applyRelayLimits(limits relayLimits) {
 	server.maxInnerBytes = int64(limits.maxInnerMB) << 20
 	server.noDownlinkGzip = limits.noDownlinkGzip
-	transport := server.upstreamTr
-	transport.ResponseHeaderTimeout = limits.responseHeaderTimeout
-	transport.DisableCompression = limits.noDownlinkGzip
-	if limits.maxInnerMB <= 24 {
-		transport.MaxIdleConns = 8
-		transport.MaxIdleConnsPerHost = 4
+	applyTransport := func(transport *http.Transport) {
+		if transport == nil {
+			return
+		}
+		transport.ResponseHeaderTimeout = limits.responseHeaderTimeout
+		transport.DisableCompression = limits.noDownlinkGzip
+		if limits.maxInnerMB <= 24 {
+			transport.MaxIdleConns = 8
+			transport.MaxIdleConnsPerHost = 4
+		}
+		if limits.maxInnerMB <= 8 {
+			transport.MaxIdleConns = 4
+			transport.MaxIdleConnsPerHost = 2
+			transport.ReadBufferSize = 2048
+			transport.WriteBufferSize = 2048
+		}
 	}
-	if limits.maxInnerMB <= 8 {
-		transport.MaxIdleConns = 4
-		transport.MaxIdleConnsPerHost = 2
-		transport.ReadBufferSize = 2048
-		transport.WriteBufferSize = 2048
+	seen := make(map[*http.Transport]struct{}, len(server.upstreamPool)+1)
+	for _, transport := range server.upstreamPool {
+		if transport == nil {
+			continue
+		}
+		if _, ok := seen[transport]; ok {
+			continue
+		}
+		seen[transport] = struct{}{}
+		applyTransport(transport)
+	}
+	if server.upstreamTr != nil {
+		if _, ok := seen[server.upstreamTr]; !ok {
+			applyTransport(server.upstreamTr)
+		}
 	}
 }
 
@@ -92,6 +129,8 @@ type Server struct {
 	cache          *protocol.ChunkCache
 	recipes        *protocol.RecipeCache
 	upstreamTr     *http.Transport
+	upstreamPool   []*http.Transport
+	upstreamNext   atomic.Uint64
 	upstreamBase   string
 	allowedDomains *certs.DomainAllowlist
 	maxRecipes     int
@@ -119,6 +158,7 @@ func runMain() error {
 	keyPath := flag.String("key", "/opt/tokzip/server.key", "TLS private key PEM path")
 	pskFile := flag.String("psk-file", "/opt/tokzip/psk.key", "PSK file path")
 	upstreamProxy := flag.String("upstream-proxy", "", "Optional upstream SOCKS5 proxy host:port (empty = direct)")
+	upstreamConns := flag.Int("upstream-conns", defaultUpstreamConns, fmt.Sprintf("Number of upstream HTTP transport shards (1-%d)", maxUpstreamConns))
 	cacheMB := flag.Int("cache-mb", 256, "In-memory RAM LRU chunk cache limit in MB")
 	cacheTTL := flag.Duration("cache-ttl", 6*time.Hour, "Chunk cache TTL")
 	maxRecipes := flag.Int("max-recipes", 256, "In-memory LRU recipe count limit")
@@ -167,16 +207,21 @@ func runMain() error {
 	fp := certFingerprint(&cert)
 
 	allowlist := certs.NewDomainAllowlist(strings.Split(*allowedDomainsFlag, ","))
-	tr := newUpstreamTransport(*upstreamProxy)
-	srv := NewRelayServerWithOptions(psk, int64(*cacheMB)*1024*1024, *cacheTTL, *maxRecipes, *maxReconstruct, tr, "", allowlist)
+	resolvedUpstreamConns := clampUpstreamConns(*upstreamConns)
+	pool := make([]*http.Transport, 0, resolvedUpstreamConns)
+	for range resolvedUpstreamConns {
+		pool = append(pool, newUpstreamTransport(*upstreamProxy))
+	}
+	srv := NewRelayServerWithOptions(psk, int64(*cacheMB)*1024*1024, *cacheTTL, *maxRecipes, *maxReconstruct, pool[0], "", allowlist)
+	srv.setUpstreamPool(pool)
 	srv.applyRelayLimits(*limits)
 
 	ln, httpSrv, err := srv.ListenAndPrepare(*listenAddr, cert)
 	if err != nil {
 		return err
 	}
-	log.Printf("tokzip-server %s listening on %s (cache=%dMB ttl=%s maxRecipes=%d maxReconstruct=%d upstreamProxy=%t domains=%d fp=%s)",
-		Version, *listenAddr, *cacheMB, *cacheTTL, srv.maxRecipes, *maxReconstruct, *upstreamProxy != "", len(allowlist.List()), fp)
+	log.Printf("tokzip-server %s listening on %s (cache=%dMB ttl=%s maxRecipes=%d maxReconstruct=%d upstreamConns=%d upstreamProxy=%t domains=%d fp=%s)",
+		Version, *listenAddr, *cacheMB, *cacheTTL, srv.maxRecipes, *maxReconstruct, len(srv.upstreamPool), *upstreamProxy != "", len(allowlist.List()), fp)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -223,17 +268,45 @@ func NewRelayServerWithOptions(psk string, cacheBytes int64, cacheTTL time.Durat
 	if maxReconstruct > 0 {
 		sem = make(chan struct{}, maxReconstruct)
 	}
+	var pool []*http.Transport
+	if tr != nil {
+		pool = []*http.Transport{tr}
+	}
 	return &Server{
 		psk:            psk,
 		cache:          protocol.NewChunkCache(cacheBytes, cacheTTL),
 		recipes:        protocol.NewRecipeCache(maxRecipes, cacheTTL),
 		upstreamTr:     tr,
+		upstreamPool:   pool,
 		upstreamBase:   upstreamBase,
 		allowedDomains: allowlist,
 		maxRecipes:     maxRecipes,
 		maxInnerBytes:  defaultMaxInnerMB << 20,
 		reconstructSem: sem,
 	}
+}
+
+func (s *Server) setUpstreamPool(pool []*http.Transport) {
+	cleaned := make([]*http.Transport, 0, len(pool))
+	for _, tr := range pool {
+		if tr != nil {
+			cleaned = append(cleaned, tr)
+		}
+	}
+	s.upstreamPool = cleaned
+	if len(cleaned) > 0 {
+		s.upstreamTr = cleaned[0]
+	} else {
+		s.upstreamTr = nil
+	}
+}
+
+func (s *Server) nextUpstreamTransport() *http.Transport {
+	if n := len(s.upstreamPool); n > 0 {
+		idx := (s.upstreamNext.Add(1) - 1) % uint64(n)
+		return s.upstreamPool[idx]
+	}
+	return s.upstreamTr
 }
 
 func (s *Server) ListenAndPrepare(listenAddr string, cert tls.Certificate) (net.Listener, *http.Server, error) {
@@ -249,6 +322,9 @@ func (s *Server) ListenAndPrepare(listenAddr string, cert tls.Certificate) (net.
 			MinVersion:   tls.VersionTLS13,
 			NextProtos:   []string{"h2", "http/1.1"},
 		},
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams: serverMaxConcurrentStreams,
+		},
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       180 * time.Second,
 	}
@@ -263,12 +339,16 @@ func (s *Server) ListenAndPrepare(listenAddr string, cert tls.Certificate) (net.
 func newUpstreamTransport(upstreamSOCKS string) *http.Transport {
 	tr := &http.Transport{
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   32,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       120 * time.Second,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: upstreamHTTP2SendPingTimeout,
+			PingTimeout:     upstreamHTTP2PingTimeout,
+		},
 	}
 	if upstreamSOCKS != "" {
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -315,6 +395,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"max_inner_bytes":      s.maxInnerBytes,
 		"downlink_gzip":        !s.noDownlinkGzip,
 		"recipes_cached":       s.recipes.Len(),
+		"upstream_conns":       len(s.upstreamPool),
 	})
 }
 
@@ -450,7 +531,16 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	outReq.ContentLength = rawLen
 
-	resp, err := s.upstreamTr.RoundTrip(outReq)
+	upTr := s.nextUpstreamTransport()
+	if upTr == nil {
+		finishUpload()
+		log.Printf("[UPSTREAM-ERR] target=%s wire=%d raw=%d err=nil-upstream-transport elapsed=%s",
+			safeTargetPath(targetURL), wireLen, rawLen, time.Since(t0).Round(time.Millisecond))
+		w.Header().Set("X-TokZip-Relay-Error", "upstream-failed")
+		http.Error(w, "upstream request failed; outcome unknown", http.StatusBadGateway)
+		return
+	}
+	resp, err := upTr.RoundTrip(outReq)
 	// Guarantee upload reader cleanup and slot release if RoundTrip exited
 	// before upload completed (e.g. dial/TLS error, early abort, custom transport).
 	finishUpload()
@@ -458,8 +548,9 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	reqBody = nil
 	outReq = nil
 	if err != nil {
-		log.Printf("[UPSTREAM-ERR] target=%s wire=%d raw=%d err=%T elapsed=%s",
-			safeTargetPath(targetURL), wireLen, rawLen, err, time.Since(t0).Round(time.Millisecond))
+		log.Printf("[UPSTREAM-ERR] target=%s wire=%d raw=%d err=%T(%s) elapsed=%s",
+			safeTargetPath(targetURL), wireLen, rawLen, err, sanitizeUpstreamErr(err), time.Since(t0).Round(time.Millisecond))
+		w.Header().Set("X-TokZip-Relay-Error", "upstream-failed")
 		http.Error(w, "upstream request failed; outcome unknown", http.StatusBadGateway)
 		return
 	}
@@ -468,7 +559,8 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	for k, vv := range resp.Header {
 		if strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Transfer-Encoding") ||
 			strings.EqualFold(k, "X-TokZip-Missing") || strings.EqualFold(k, "X-TokZip-Bypass") ||
-			strings.EqualFold(k, "X-TokZip-Frame") || strings.EqualFold(k, "X-Relay-Encoding") {
+			strings.EqualFold(k, "X-TokZip-Frame") || strings.EqualFold(k, "X-TokZip-Relay-Error") ||
+			strings.EqualFold(k, "X-Relay-Encoding") {
 			continue
 		}
 		for _, v := range vv {
@@ -647,6 +739,35 @@ func safeTargetPath(raw string) string {
 		return "<invalid>"
 	}
 	return u.Hostname() + u.Path
+}
+
+var urlQueryFragRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>?#]+)[?#][^\s"'<>]*`)
+
+func sanitizeUpstreamErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	var stripURLs func(error)
+	stripURLs = func(cur error) {
+		if cur == nil {
+			return
+		}
+		if ue, ok := cur.(*url.Error); ok && ue.URL != "" && strings.ContainsAny(ue.URL, "?#") {
+			clean := safeTargetPath(ue.URL)
+			s = strings.ReplaceAll(s, strconv.Quote(ue.URL), strconv.Quote(clean))
+			s = strings.ReplaceAll(s, ue.URL, clean)
+		}
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			for _, sub := range multi.Unwrap() {
+				stripURLs(sub)
+			}
+			return
+		}
+		stripURLs(errors.Unwrap(cur))
+	}
+	stripURLs(err)
+	return urlQueryFragRe.ReplaceAllString(s, "$1")
 }
 
 func ensureSelfSignedCert(certPath, keyPath, san string) (string, error) {
