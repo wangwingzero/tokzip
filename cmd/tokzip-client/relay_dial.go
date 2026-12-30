@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	relayDirectDialTimeout      = 4 * time.Second
+	relayDirectDialTimeout      = 6 * time.Second
 	relayDirectFallbackCooldown = 3 * time.Minute
 )
 
@@ -25,6 +25,10 @@ func relayNetworkFailure(err error) bool {
 }
 
 func (relay *relayRuntime) directThenSOCKS5(transport *http.Transport, upstream string) func(context.Context, string, string) (net.Conn, error) {
+	return relay.directThenSOCKS5Dynamic(transport, upstream, nil, true)
+}
+
+func (relay *relayRuntime) directThenSOCKS5Dynamic(transport *http.Transport, upstream string, shouldDirect func() bool, allowFallback bool) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		pinned := transport.TLSClientConfig.Clone()
 		dialDirect := func(parent context.Context) (net.Conn, error) {
@@ -55,6 +59,23 @@ func (relay *relayRuntime) directThenSOCKS5(transport *http.Transport, upstream 
 				return nil, err
 			}
 			return secured, nil
+		}
+
+		if shouldDirect != nil && !shouldDirect() {
+			conn, err := dialBackup(ctx)
+			if err == nil {
+				relay.viaFallback.Store(false)
+			}
+			return conn, err
+		}
+
+		if !allowFallback {
+			conn, err := dialDirect(ctx)
+			if err == nil {
+				relay.clearDirectCooldown()
+				relay.viaFallback.Store(false)
+			}
+			return conn, err
 		}
 
 		if relay.inDirectCooldown(time.Now()) {
@@ -91,7 +112,8 @@ func (relay *relayRuntime) directThenSOCKS5(transport *http.Transport, upstream 
 		wasFallback := relay.viaFallback.Swap(true)
 		relay.directCooldownUntil.Store(time.Now().Add(relayDirectFallbackCooldown).UnixNano())
 		if !wasFallback {
-			log.Printf("[ROUTE] relay=%s direct dial failed; using SOCKS5 fallback for %s", relay.profile.Name, relayDirectFallbackCooldown)
+			log.Printf("[ROUTE] relay=%s direct dial failed (%s); using SOCKS5 fallback for %s",
+				relay.profile.Name, sanitizeRelayErr(err, relay.profile.RelayPSK, relay.profile.RelayCertSHA256), relayDirectFallbackCooldown)
 		}
 		return secured, nil
 	}

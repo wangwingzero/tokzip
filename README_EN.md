@@ -26,7 +26,11 @@ TokZip reduces repeated uploads of long conversations, code and files, especiall
 
 The dashboard separately counts established passthrough tunnels and live bytes in each direction. Encrypted passthrough produces no HTTP records and contributes nothing to reported savings. The relay dial setting describes the connection to the relay. Proxy detection helps select a relay by the configured upstream node.
 
-In Windows auto mode, a failed cost probe preserves the last confirmed metered state for up to 20 seconds. A different Wi-Fi profile or an explicit new cost takes effect immediately. Direct relays can opt into a [SOCKS5 fallback](AI_DEPLOY.md#relay-fallback).
+In Windows auto mode, the detector polls every 10 seconds with a 4-second timeout and shares a 5-second OS probe cache across Hub profiles. Transient `netsh` timeouts preserve the last valid cost state and SSID for up to 30 seconds without flushing idle HTTP/2 pools; explicit metered (`Fixed`) grace stays at 20 seconds. A different Wi-Fi profile or an explicit new cost takes effect immediately. Direct relays can opt into a [SOCKS5 fallback](AI_DEPLOY.md#relay-fallback).
+
+Optional `region_auto_direct` reads `network-region.json` written by an external network detector: on SSID-matched compliant overseas networks, relay, direct-small and passthrough traffic automatically dial direct with a pre-write SOCKS5 fallback and 3-minute cooldown. `satellite` mode and blocked regions (`CN/HK/MO/RU/BY/KP/IR/SY/CU`) always stay on upstream SOCKS5. Override at runtime via `POST /route?set=auto|direct|proxy` on the local admin port.
+
+`imgslim` adds a base64-indexed `SlimCache` (isolated by `slim` mode and MIME type so warm hits skip base64 decoding) plus typed pixel fast paths for `RGBA`, `NRGBA` and `YCbCr`. `scripts/hub-watchdog.ps1` monitors every profile `listen_addr` port alongside the admin port and verifies `/api/status` JSON health before restarting a live Hub process.
 
 In the standalone Windows monitor, press `A` to launch the target GUI or `Q` to close only the monitor. `-MonitorOnly` hides `A`. See the [standalone instructions](AI_DEPLOY.md#entrypoints) for CLIs, Store apps, macOS and Linux.
 

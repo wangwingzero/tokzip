@@ -28,18 +28,30 @@ type slimResult struct {
 	raw  []byte
 }
 
-// SlimCache caches deterministic image conversions keyed by original image SHA-256.
+// SlimCache caches deterministic image conversions keyed by original image SHA-256
+// and a secondary base64-key index keyed by sha256(slimBit || mime || 0x00 || b64data).
 type SlimCache struct {
 	mu       sync.Mutex
 	maxBytes int64
 	curBytes int64
 	ll       *list.List
 	items    map[[32]byte]*list.Element
+	b64Index map[[32]byte]*list.Element
 }
 
 type slimNode struct {
-	key [32]byte
-	res slimResult
+	hasOrigKey bool
+	key        [32]byte
+	b64Keys    [][32]byte
+	blobHash   [32]byte
+	didSlim    bool
+	res        slimResult
+}
+
+type slimCacheEntry struct {
+	res      slimResult
+	blobHash [32]byte
+	didSlim  bool
 }
 
 func NewSlimCache(maxBytes int64) *SlimCache {
@@ -47,21 +59,96 @@ func NewSlimCache(maxBytes int64) *SlimCache {
 		maxBytes: maxBytes,
 		ll:       list.New(),
 		items:    make(map[[32]byte]*list.Element),
+		b64Index: make(map[[32]byte]*list.Element),
 	}
 }
 
-func (s *SlimCache) get(key [32]byte) (slimResult, bool) {
+func (s *SlimCache) get(key [32]byte) (slimCacheEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	el, ok := s.items[key]
 	if !ok {
-		return slimResult{}, false
+		return slimCacheEntry{}, false
 	}
 	s.ll.MoveToFront(el)
-	return el.Value.(*slimNode).res, true
+	nd := el.Value.(*slimNode)
+	return slimCacheEntry{res: nd.res, blobHash: nd.blobHash, didSlim: nd.didSlim}, true
 }
 
-func (s *SlimCache) put(key [32]byte, res slimResult) {
+func (s *SlimCache) getB64(b64Key [32]byte) (slimCacheEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	el, ok := s.b64Index[b64Key]
+	if !ok {
+		return slimCacheEntry{}, false
+	}
+	s.ll.MoveToFront(el)
+	nd := el.Value.(*slimNode)
+	return slimCacheEntry{res: nd.res, blobHash: nd.blobHash, didSlim: nd.didSlim}, true
+}
+
+func (s *SlimCache) attachB64(origKey, b64Key [32]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	el, ok := s.items[origKey]
+	if !ok {
+		return
+	}
+	s.linkB64KeyLocked(el, b64Key)
+	s.ll.MoveToFront(el)
+}
+
+func (s *SlimCache) linkB64KeyLocked(el *list.Element, b64Key [32]byte) {
+	if prev, ok := s.b64Index[b64Key]; ok {
+		if prev == el {
+			return
+		}
+		pnd := prev.Value.(*slimNode)
+		for i, k := range pnd.b64Keys {
+			if k == b64Key {
+				pnd.b64Keys = append(pnd.b64Keys[:i], pnd.b64Keys[i+1:]...)
+				break
+			}
+		}
+		if !pnd.hasOrigKey && len(pnd.b64Keys) == 0 {
+			s.curBytes -= int64(len(pnd.res.raw))
+			s.ll.Remove(prev)
+		}
+	}
+	nd := el.Value.(*slimNode)
+	for _, k := range nd.b64Keys {
+		if k == b64Key {
+			s.b64Index[b64Key] = el
+			return
+		}
+	}
+	nd.b64Keys = append(nd.b64Keys, b64Key)
+	s.b64Index[b64Key] = el
+}
+
+func (s *SlimCache) unlinkAllB64KeysLocked(nd *slimNode, el *list.Element) {
+	for _, bk := range nd.b64Keys {
+		if cur, ok := s.b64Index[bk]; ok && cur == el {
+			delete(s.b64Index, bk)
+		}
+	}
+	nd.b64Keys = nd.b64Keys[:0]
+}
+
+func (s *SlimCache) evictLocked() {
+	for s.curBytes > s.maxBytes && s.ll.Len() > 0 {
+		back := s.ll.Back()
+		nd := back.Value.(*slimNode)
+		if nd.hasOrigKey {
+			delete(s.items, nd.key)
+		}
+		s.unlinkAllB64KeysLocked(nd, back)
+		s.curBytes -= int64(len(nd.res.raw))
+		s.ll.Remove(back)
+	}
+}
+
+func (s *SlimCache) put(key, b64Key [32]byte, res slimResult, blobHash [32]byte, didSlim bool) {
 	if int64(len(res.raw)) > s.maxBytes {
 		return
 	}
@@ -69,22 +156,86 @@ func (s *SlimCache) put(key [32]byte, res slimResult) {
 	defer s.mu.Unlock()
 	if el, ok := s.items[key]; ok {
 		old := el.Value.(*slimNode)
+		if old.didSlim != didSlim || old.res.mime != res.mime || !bytes.Equal(old.res.raw, res.raw) {
+			s.unlinkAllB64KeysLocked(old, el)
+		}
 		s.curBytes -= int64(len(old.res.raw))
 		old.res = res
+		old.blobHash = blobHash
+		old.didSlim = didSlim
 		s.curBytes += int64(len(res.raw))
+		s.linkB64KeyLocked(el, b64Key)
 		s.ll.MoveToFront(el)
 	} else {
-		el := s.ll.PushFront(&slimNode{key: key, res: res})
+		nd := &slimNode{
+			hasOrigKey: true,
+			key:        key,
+			blobHash:   blobHash,
+			didSlim:    didSlim,
+			res:        res,
+		}
+		el := s.ll.PushFront(nd)
 		s.items[key] = el
+		s.linkB64KeyLocked(el, b64Key)
 		s.curBytes += int64(len(res.raw))
 	}
-	for s.curBytes > s.maxBytes && s.ll.Len() > 0 {
-		back := s.ll.Back()
-		nd := back.Value.(*slimNode)
-		delete(s.items, nd.key)
-		s.curBytes -= int64(len(nd.res.raw))
-		s.ll.Remove(back)
+	s.evictLocked()
+}
+
+func (s *SlimCache) putB64(b64Key [32]byte, res slimResult, blobHash [32]byte, didSlim bool) {
+	if int64(len(res.raw)) > s.maxBytes {
+		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if el, ok := s.b64Index[b64Key]; ok {
+		old := el.Value.(*slimNode)
+		if !old.hasOrigKey {
+			s.curBytes -= int64(len(old.res.raw))
+			old.res = res
+			old.blobHash = blobHash
+			old.didSlim = didSlim
+			s.curBytes += int64(len(res.raw))
+		}
+		s.ll.MoveToFront(el)
+	} else {
+		nd := &slimNode{
+			blobHash: blobHash,
+			didSlim:  didSlim,
+			res:      res,
+		}
+		el := s.ll.PushFront(nd)
+		s.linkB64KeyLocked(el, b64Key)
+		s.curBytes += int64(len(res.raw))
+	}
+	s.evictLocked()
+}
+
+func computeOrigKey(mime string, raw []byte) [32]byte {
+	var sep [1]byte
+	h := sha256.New()
+	_, _ = io.WriteString(h, mime)
+	h.Write(sep[:])
+	h.Write(raw)
+	var key [32]byte
+	h.Sum(key[:0])
+	return key
+}
+
+func computeB64Key(slimImages bool, mimeVal, dataVal []byte) [32]byte {
+	var slimBit [1]byte
+	if slimImages {
+		slimBit[0] = 1
+	}
+	var sep [1]byte
+	h := sha256.New()
+	h.Write(slimBit[:])
+	h.Write(mimeVal)
+	h.Write(sep[:])
+	h.Write(dataVal)
+	var key [32]byte
+	h.Sum(key[:0])
+	return key
 }
 
 type BlobPart struct {
@@ -101,7 +252,11 @@ func ExtractAndSlimInlineImages(jsonBytes []byte, slimImages bool, cache *SlimCa
 	}
 
 	var out bytes.Buffer
-	out.Grow(len(jsonBytes) / 2)
+	growHint := len(jsonBytes) / 2
+	if growHint > 64*1024 {
+		growHint = 64 * 1024
+	}
+	out.Grow(growHint)
 	var blobs []BlobPart
 	seen := make(map[[32]byte]struct{})
 	slimmed := 0
@@ -187,23 +342,14 @@ func findObjectStart(b []byte, keyIdx int) int {
 
 func findObjectEnd(b []byte, openBrace int) int {
 	depth := 0
-	inStr := false
-	esc := false
 	for k := openBrace; k < len(b); k++ {
-		ch := b[k]
-		if inStr {
-			if esc {
-				esc = false
-			} else if ch == '\\' {
-				esc = true
-			} else if ch == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch ch {
+		switch b[k] {
 		case '"':
-			inStr = true
+			end := skipJSONString(b, k)
+			if end < 0 {
+				return -1
+			}
+			k = end
 		case '{':
 			depth++
 		case '}':
@@ -223,49 +369,80 @@ func transformInlineObj(obj []byte, slimImages bool, cache *SlimCache) ([]byte, 
 		return nil, BlobPart{}, false, false
 	}
 
-	raw := make([]byte, canonicalInlineBase64.DecodedLen(len(dataVal)))
-	decodedLen, err := canonicalInlineBase64.Decode(raw, dataVal)
-	if err != nil || canonicalInlineBase64.EncodedLen(decodedLen) != len(dataVal) {
-		return nil, BlobPart{}, false, false
-	}
-	raw = raw[:decodedLen]
-
-	newMime := string(mimeVal)
+	var newMime string
+	var raw []byte
+	var bh [32]byte
 	didSlim := false
-	isPNG := newMime == "image/png" && len(raw) > SlimPNGMin
-	isJPEG := (newMime == "image/jpeg" || newMime == "image/jpg") && len(raw) > SlimJPEGMin
+	var b64Key [32]byte
 
-	if slimImages && (isPNG || isJPEG) && !jpegHasExif(raw) {
-		origHash := sha256.Sum256(raw)
-		if cache != nil {
-			if cached, ok := cache.get(origHash); ok {
-				if cached.mime != newMime || !bytes.Equal(cached.raw, raw) {
-					didSlim = true
+	if cache != nil {
+		b64Key = computeB64Key(slimImages, mimeVal, dataVal)
+		if cached, ok := cache.getB64(b64Key); ok {
+			newMime = cached.res.mime
+			raw = cached.res.raw
+			bh = cached.blobHash
+			didSlim = cached.didSlim
+			goto buildMarker
+		}
+	}
+
+	{
+		raw = make([]byte, canonicalInlineBase64.DecodedLen(len(dataVal)))
+		decodedLen, err := canonicalInlineBase64.Decode(raw, dataVal)
+		if err != nil || canonicalInlineBase64.EncodedLen(decodedLen) != len(dataVal) {
+			return nil, BlobPart{}, false, false
+		}
+		raw = raw[:decodedLen]
+
+		newMime = string(mimeVal)
+		isPNG := newMime == "image/png" && len(raw) > SlimPNGMin
+		isJPEG := (newMime == "image/jpeg" || newMime == "image/jpg") && len(raw) > SlimJPEGMin
+
+		if slimImages && (isPNG || isJPEG) && !jpegHasExif(raw) {
+			origHash := computeOrigKey(newMime, raw)
+			if cache != nil {
+				if cached, ok := cache.get(origHash); ok {
+					if cached.res.mime != newMime || !bytes.Equal(cached.res.raw, raw) {
+						didSlim = true
+					}
+					if didSlim == cached.didSlim {
+						cache.attachB64(origHash, b64Key)
+					}
+					newMime = cached.res.mime
+					raw = cached.res.raw
+					bh = cached.blobHash
+					goto buildMarker
 				}
-				newMime = cached.mime
-				raw = cached.raw
+			}
+			if conv, ok := slimImageToJPEG(raw, isPNG); ok && len(conv) < (len(raw)*72)/100 {
+				res := slimResult{mime: "image/jpeg", raw: conv}
+				bh = sha256.Sum256(conv)
+				didSlim = true
+				if cache != nil {
+					cache.put(origHash, b64Key, res, bh, true)
+				}
+				newMime = res.mime
+				raw = res.raw
 				goto buildMarker
 			}
-		}
-		if conv, ok := slimImageToJPEG(raw, isPNG); ok && len(conv) < (len(raw)*72)/100 {
-			res := slimResult{mime: "image/jpeg", raw: conv}
+			bh = sha256.Sum256(raw)
 			if cache != nil {
-				cache.put(origHash, res)
+				cache.put(origHash, b64Key, slimResult{mime: newMime, raw: raw}, bh, false)
 			}
-			newMime = res.mime
-			raw = res.raw
-			didSlim = true
-		} else if cache != nil {
-			cache.put(origHash, slimResult{mime: newMime, raw: raw})
+			goto buildMarker
+		}
+
+		bh = sha256.Sum256(raw)
+		if cache != nil {
+			cache.putB64(b64Key, slimResult{mime: newMime, raw: raw}, bh, false)
 		}
 	}
 
 buildMarker:
-	bh := sha256.Sum256(raw)
 	marker := BlobMarkerHead + hex32(bh)
 
 	var nb bytes.Buffer
-	nb.Grow(len(mimeVal) + len(marker) + 64)
+	nb.Grow(len(newMime) + len(marker) + 64)
 	if mimeValStart < dataValStart {
 		nb.Write(obj[:mimeValStart])
 		nb.WriteString(newMime)
@@ -331,19 +508,16 @@ func findStringField(obj []byte, name1, name2 string) (key string, val []byte, v
 }
 
 func skipJSONString(b []byte, openQuote int) int {
-	esc := false
-	for k := openQuote + 1; k < len(b); k++ {
-		if esc {
-			esc = false
-			continue
+	for k := openQuote + 1; k < len(b); {
+		q := bytes.IndexByte(b[k:], '"')
+		if q < 0 {
+			return -1
 		}
-		if b[k] == '\\' {
-			esc = true
-			continue
+		bs := bytes.IndexByte(b[k:k+q], '\\')
+		if bs < 0 {
+			return k + q
 		}
-		if b[k] == '"' {
-			return k
-		}
+		k += bs + 2
 	}
 	return -1
 }
@@ -668,9 +842,63 @@ func flattenOverWhite(src image.Image) *image.RGBA {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.SetRGBA(x, y, blendWhite(src.At(b.Min.X+x, b.Min.Y+y)))
+	switch s := src.(type) {
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			so := y * s.Stride
+			do := y * dst.Stride
+			for x := 0; x < w; x++ {
+				sp := so + x*4
+				dp := do + x*4
+				c := blendWhiteRGBA(s.Pix[sp], s.Pix[sp+1], s.Pix[sp+2], s.Pix[sp+3])
+				dst.Pix[dp] = c.R
+				dst.Pix[dp+1] = c.G
+				dst.Pix[dp+2] = c.B
+				dst.Pix[dp+3] = c.A
+			}
+		}
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			so := y * s.Stride
+			do := y * dst.Stride
+			for x := 0; x < w; x++ {
+				sp := so + x*4
+				dp := do + x*4
+				c := blendWhiteNRGBA(s.Pix[sp], s.Pix[sp+1], s.Pix[sp+2], s.Pix[sp+3])
+				dst.Pix[dp] = c.R
+				dst.Pix[dp+1] = c.G
+				dst.Pix[dp+2] = c.B
+				dst.Pix[dp+3] = c.A
+			}
+		}
+	case *image.YCbCr:
+		minX, minY := b.Min.X, b.Min.Y
+		for y := 0; y < h; y++ {
+			sy := minY + y
+			do := y * dst.Stride
+			for x := 0; x < w; x++ {
+				sx := minX + x
+				yi := s.YOffset(sx, sy)
+				ci := s.COffset(sx, sy)
+				r, g, bl := color.YCbCrToRGB(s.Y[yi], s.Cb[ci], s.Cr[ci])
+				dp := do + x*4
+				dst.Pix[dp] = r
+				dst.Pix[dp+1] = g
+				dst.Pix[dp+2] = bl
+				dst.Pix[dp+3] = 255
+			}
+		}
+	default:
+		for y := 0; y < h; y++ {
+			do := y * dst.Stride
+			for x := 0; x < w; x++ {
+				c := blendWhite(src.At(b.Min.X+x, b.Min.Y+y))
+				dp := do + x*4
+				dst.Pix[dp] = c.R
+				dst.Pix[dp+1] = c.G
+				dst.Pix[dp+2] = c.B
+				dst.Pix[dp+3] = c.A
+			}
 		}
 	}
 	return dst
@@ -680,32 +908,138 @@ func resizeBilinearOverWhite(src image.Image, nw, nh int) *image.RGBA {
 	b := src.Bounds()
 	sw, sh := b.Dx(), b.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
-	for y := 0; y < nh; y++ {
-		sy := float64(y) * float64(sh-1) / float64(max1(nh-1))
-		y0 := int(sy)
-		y1 := y0 + 1
-		if y1 >= sh {
-			y1 = sh - 1
+	x0s := make([]int, nw)
+	x1s := make([]int, nw)
+	fxs := make([]float64, nw)
+	swm1 := float64(sw - 1)
+	nwm1 := float64(max1(nw - 1))
+	for x := 0; x < nw; x++ {
+		sx := float64(x) * swm1 / nwm1
+		x0 := int(sx)
+		x1 := x0 + 1
+		if x1 >= sw {
+			x1 = sw - 1
 		}
-		fy := sy - float64(y0)
-		for x := 0; x < nw; x++ {
-			sx := float64(x) * float64(sw-1) / float64(max1(nw-1))
-			x0 := int(sx)
-			x1 := x0 + 1
-			if x1 >= sw {
-				x1 = sw - 1
+		x0s[x] = x0
+		x1s[x] = x1
+		fxs[x] = sx - float64(x0)
+	}
+	shm1 := float64(sh - 1)
+	nhm1 := float64(max1(nh - 1))
+
+	switch s := src.(type) {
+	case *image.RGBA:
+		for y := 0; y < nh; y++ {
+			sy := float64(y) * shm1 / nhm1
+			y0 := int(sy)
+			y1 := y0 + 1
+			if y1 >= sh {
+				y1 = sh - 1
 			}
-			fx := sx - float64(x0)
-
-			c00 := blendWhite(src.At(b.Min.X+x0, b.Min.Y+y0))
-			c10 := blendWhite(src.At(b.Min.X+x1, b.Min.Y+y0))
-			c01 := blendWhite(src.At(b.Min.X+x0, b.Min.Y+y1))
-			c11 := blendWhite(src.At(b.Min.X+x1, b.Min.Y+y1))
-
-			r := bilerp(c00.R, c10.R, c01.R, c11.R, fx, fy)
-			g := bilerp(c00.G, c10.G, c01.G, c11.G, fx, fy)
-			bl := bilerp(c00.B, c10.B, c01.B, c11.B, fx, fy)
-			dst.SetRGBA(x, y, color.RGBA{R: r, G: g, B: bl, A: 255})
+			fy := sy - float64(y0)
+			r0 := y0 * s.Stride
+			r1 := y1 * s.Stride
+			do := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				fx := fxs[x]
+				ox0 := x0s[x] * 4
+				ox1 := x1s[x] * 4
+				p00, p10 := r0+ox0, r0+ox1
+				p01, p11 := r1+ox0, r1+ox1
+				c00 := blendWhiteRGBA(s.Pix[p00], s.Pix[p00+1], s.Pix[p00+2], s.Pix[p00+3])
+				c10 := blendWhiteRGBA(s.Pix[p10], s.Pix[p10+1], s.Pix[p10+2], s.Pix[p10+3])
+				c01 := blendWhiteRGBA(s.Pix[p01], s.Pix[p01+1], s.Pix[p01+2], s.Pix[p01+3])
+				c11 := blendWhiteRGBA(s.Pix[p11], s.Pix[p11+1], s.Pix[p11+2], s.Pix[p11+3])
+				dp := do + x*4
+				dst.Pix[dp] = bilerp(c00.R, c10.R, c01.R, c11.R, fx, fy)
+				dst.Pix[dp+1] = bilerp(c00.G, c10.G, c01.G, c11.G, fx, fy)
+				dst.Pix[dp+2] = bilerp(c00.B, c10.B, c01.B, c11.B, fx, fy)
+				dst.Pix[dp+3] = 255
+			}
+		}
+	case *image.NRGBA:
+		for y := 0; y < nh; y++ {
+			sy := float64(y) * shm1 / nhm1
+			y0 := int(sy)
+			y1 := y0 + 1
+			if y1 >= sh {
+				y1 = sh - 1
+			}
+			fy := sy - float64(y0)
+			r0 := y0 * s.Stride
+			r1 := y1 * s.Stride
+			do := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				fx := fxs[x]
+				ox0 := x0s[x] * 4
+				ox1 := x1s[x] * 4
+				p00, p10 := r0+ox0, r0+ox1
+				p01, p11 := r1+ox0, r1+ox1
+				c00 := blendWhiteNRGBA(s.Pix[p00], s.Pix[p00+1], s.Pix[p00+2], s.Pix[p00+3])
+				c10 := blendWhiteNRGBA(s.Pix[p10], s.Pix[p10+1], s.Pix[p10+2], s.Pix[p10+3])
+				c01 := blendWhiteNRGBA(s.Pix[p01], s.Pix[p01+1], s.Pix[p01+2], s.Pix[p01+3])
+				c11 := blendWhiteNRGBA(s.Pix[p11], s.Pix[p11+1], s.Pix[p11+2], s.Pix[p11+3])
+				dp := do + x*4
+				dst.Pix[dp] = bilerp(c00.R, c10.R, c01.R, c11.R, fx, fy)
+				dst.Pix[dp+1] = bilerp(c00.G, c10.G, c01.G, c11.G, fx, fy)
+				dst.Pix[dp+2] = bilerp(c00.B, c10.B, c01.B, c11.B, fx, fy)
+				dst.Pix[dp+3] = 255
+			}
+		}
+	case *image.YCbCr:
+		minX, minY := b.Min.X, b.Min.Y
+		for y := 0; y < nh; y++ {
+			sy := float64(y) * shm1 / nhm1
+			y0 := int(sy)
+			y1 := y0 + 1
+			if y1 >= sh {
+				y1 = sh - 1
+			}
+			fy := sy - float64(y0)
+			sy0, sy1 := minY+y0, minY+y1
+			do := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				fx := fxs[x]
+				sx0, sx1 := minX+x0s[x], minX+x1s[x]
+				yi00, ci00 := s.YOffset(sx0, sy0), s.COffset(sx0, sy0)
+				yi10, ci10 := s.YOffset(sx1, sy0), s.COffset(sx1, sy0)
+				yi01, ci01 := s.YOffset(sx0, sy1), s.COffset(sx0, sy1)
+				yi11, ci11 := s.YOffset(sx1, sy1), s.COffset(sx1, sy1)
+				r00, g00, b00 := color.YCbCrToRGB(s.Y[yi00], s.Cb[ci00], s.Cr[ci00])
+				r10, g10, b10 := color.YCbCrToRGB(s.Y[yi10], s.Cb[ci10], s.Cr[ci10])
+				r01, g01, b01 := color.YCbCrToRGB(s.Y[yi01], s.Cb[ci01], s.Cr[ci01])
+				r11, g11, b11 := color.YCbCrToRGB(s.Y[yi11], s.Cb[ci11], s.Cr[ci11])
+				dp := do + x*4
+				dst.Pix[dp] = bilerp(r00, r10, r01, r11, fx, fy)
+				dst.Pix[dp+1] = bilerp(g00, g10, g01, g11, fx, fy)
+				dst.Pix[dp+2] = bilerp(b00, b10, b01, b11, fx, fy)
+				dst.Pix[dp+3] = 255
+			}
+		}
+	default:
+		for y := 0; y < nh; y++ {
+			sy := float64(y) * shm1 / nhm1
+			y0 := int(sy)
+			y1 := y0 + 1
+			if y1 >= sh {
+				y1 = sh - 1
+			}
+			fy := sy - float64(y0)
+			do := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				x0 := x0s[x]
+				x1 := x1s[x]
+				fx := fxs[x]
+				c00 := blendWhite(src.At(b.Min.X+x0, b.Min.Y+y0))
+				c10 := blendWhite(src.At(b.Min.X+x1, b.Min.Y+y0))
+				c01 := blendWhite(src.At(b.Min.X+x0, b.Min.Y+y1))
+				c11 := blendWhite(src.At(b.Min.X+x1, b.Min.Y+y1))
+				dp := do + x*4
+				dst.Pix[dp] = bilerp(c00.R, c10.R, c01.R, c11.R, fx, fy)
+				dst.Pix[dp+1] = bilerp(c00.G, c10.G, c01.G, c11.G, fx, fy)
+				dst.Pix[dp+2] = bilerp(c00.B, c10.B, c01.B, c11.B, fx, fy)
+				dst.Pix[dp+3] = 255
+			}
 		}
 	}
 	return dst
@@ -716,6 +1050,42 @@ func max1(v int) int {
 		return 1
 	}
 	return v
+}
+
+func blendWhiteRGBA(r, g, b, a uint8) color.RGBA {
+	if a == 255 {
+		return color.RGBA{R: r, G: g, B: b, A: 255}
+	}
+	if a == 0 {
+		return color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	}
+	invA := uint32(0xffff) - uint32(a)*0x101
+	return color.RGBA{
+		R: uint8((uint32(r)*0x101 + invA) >> 8),
+		G: uint8((uint32(g)*0x101 + invA) >> 8),
+		B: uint8((uint32(b)*0x101 + invA) >> 8),
+		A: 255,
+	}
+}
+
+func blendWhiteNRGBA(r, g, b, a uint8) color.RGBA {
+	if a == 255 {
+		return color.RGBA{R: r, G: g, B: b, A: 255}
+	}
+	if a == 0 {
+		return color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	}
+	a32 := uint32(a)
+	r16 := (uint32(r) * 0x101 * a32) / 0xff
+	g16 := (uint32(g) * 0x101 * a32) / 0xff
+	b16 := (uint32(b) * 0x101 * a32) / 0xff
+	invA := uint32(0xffff) - a32*0x101
+	return color.RGBA{
+		R: uint8((r16 + invA) >> 8),
+		G: uint8((g16 + invA) >> 8),
+		B: uint8((b16 + invA) >> 8),
+		A: 255,
+	}
 }
 
 func blendWhite(c color.Color) color.RGBA {

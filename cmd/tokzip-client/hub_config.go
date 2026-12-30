@@ -98,6 +98,14 @@ func (profile *hubProfile) loadInstance() {
 	}
 	settings.CertDir = hubResolvePath(profile.DataDir, settings.CertDir)
 	settings.OverridePath = hubResolvePath(profile.DataDir, settings.OverridePath)
+	if strings.TrimSpace(settings.RouteOverridePath) == "" {
+		settings.RouteOverridePath = defaultRouteOverridePath(settings.OverridePath)
+	} else {
+		settings.RouteOverridePath = hubResolvePath(profile.DataDir, settings.RouteOverridePath)
+	}
+	if strings.TrimSpace(settings.RegionHintPath) != "" {
+		settings.RegionHintPath = hubResolvePath(profile.DataDir, settings.RegionHintPath)
+	}
 	if settings.ListenAddr == "" {
 		settings.ListenAddr = "127.0.0.1:10828"
 	}

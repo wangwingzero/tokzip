@@ -8,6 +8,9 @@
     "generativelanguage.googleapis.com"
   ],
   "broadband_min_bytes": 65536,
+  "relay_fast_conns": 4,
+  "relay_bulk_conns": 2,
+  "region_auto_direct": false,
   "image_slim_enabled": false,
   "relays": [
     {
@@ -18,6 +21,7 @@
       "relay_cert_sha256": "REPLACE_WITH_CERT_SHA256",
       "broadband_dedup": true,
       "direct_relay": false,
+      "socks5_fallback": true,
       "default": true
     }
   ]

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -216,5 +217,246 @@ func TestWindowsProfileNameAndFullWidthSeparator(test *testing.T) {
 		if status := detector.Status(); status.EffectiveMode != ModeMetered {
 			test.Errorf("profile was not detected for %q: %+v", interfaces, status)
 		}
+	}
+}
+
+func TestSSIDExtractionAndFallback(test *testing.T) {
+	for _, sample := range []struct {
+		name       string
+		interfaces string
+		profileCmd string
+		wantSSID   string
+	}{
+		{"distinct ssid and profile", "SSID : MyWiFi-5G\r\nProfile : HomeProfile", "wlan show profile name=HomeProfile", "MyWiFi-5G"},
+		{"fallback to profile", "Profile : OfficeProfile", "wlan show profile name=OfficeProfile", "OfficeProfile"},
+		{"ssid only", "SSID : GuestNet", "wlan show profile name=GuestNet", "GuestNet"},
+	} {
+		test.Run(sample.name, func(test *testing.T) {
+			detector := &Detector{overridePath: filepath.Join(test.TempDir(), "mode.override")}
+			detector.netsh = func(ctx context.Context, args ...string) ([]byte, error) {
+				switch strings.Join(args, " ") {
+				case "int tcp show global":
+					return []byte("Initial RTO : 1000"), nil
+				case "wlan show interfaces":
+					return []byte(sample.interfaces), nil
+				case sample.profileCmd:
+					return []byte("Cost : Unrestricted"), nil
+				default:
+					test.Fatalf("unexpected probe: %v", args)
+					return nil, os.ErrInvalid
+				}
+			}
+			detector.Refresh()
+			if status := detector.Status(); status.SSID != sample.wantSSID || status.WlanCost != "Unrestricted" {
+				test.Fatalf("got %+v, want ssid=%q cost=Unrestricted", status, sample.wantSSID)
+			}
+		})
+	}
+}
+
+func TestValidCostTimeoutGrace(test *testing.T) {
+	var detector Detector
+	start := time.Now()
+
+	// Seed Unrestricted on HomeProfile / MyWiFi.
+	cost, ssid := detector.resolveCostAndSSID("Unrestricted", "HomeProfile", "MyWiFi", false, start)
+	if cost != "Unrestricted" || ssid != "MyWiFi" {
+		test.Fatalf("seed: got %q/%q, want Unrestricted/MyWiFi", cost, ssid)
+	}
+	// Interface timeout at +10s retains Unrestricted and SSID.
+	cost, ssid = detector.resolveCostAndSSID(unknownCost, "", "", true, start.Add(10*time.Second))
+	if cost != "Unrestricted" || ssid != "MyWiFi" {
+		test.Fatalf("interface timeout +10s: got %q/%q, want Unrestricted/MyWiFi", cost, ssid)
+	}
+	// Profile timeout on same profile at +29s retains Unrestricted and SSID.
+	cost, ssid = detector.resolveCostAndSSID(unknownCost, "homeprofile", "MyWiFi", true, start.Add(29*time.Second))
+	if cost != "Unrestricted" || ssid != "MyWiFi" {
+		test.Fatalf("profile timeout +29s: got %q/%q, want Unrestricted/MyWiFi", cost, ssid)
+	}
+	// Expires at +30s (does not extend from timeouts).
+	cost, ssid = detector.resolveCostAndSSID(unknownCost, "", "", true, start.Add(30*time.Second))
+	if cost != unknownCost || ssid != "" {
+		test.Fatalf("timeout +30s: got %q/%q, want Unknown/empty", cost, ssid)
+	}
+
+	// Re-seed and confirm profile change clears grace immediately.
+	detector.resolveCostAndSSID("Unrestricted", "HomeProfile", "MyWiFi", false, start.Add(40*time.Second))
+	cost, ssid = detector.resolveCostAndSSID(unknownCost, "OfficeProfile", "OfficeWiFi", true, start.Add(45*time.Second))
+	if cost != unknownCost || ssid != "OfficeWiFi" {
+		test.Fatalf("profile change: got %q/%q, want Unknown/OfficeWiFi", cost, ssid)
+	}
+	cost, _ = detector.resolveCostAndSSID(unknownCost, "", "", true, start.Add(46*time.Second))
+	if cost != unknownCost {
+		test.Fatalf("after profile change timeout: got %q, want Unknown", cost)
+	}
+
+	// Re-seed and confirm explicit Cost: Unknown clears grace immediately.
+	detector.resolveCostAndSSID("Unrestricted", "HomeProfile", "MyWiFi", false, start.Add(60*time.Second))
+	cost, ssid = detector.resolveCostAndSSID(unknownCost, "HomeProfile", "MyWiFi", false, start.Add(65*time.Second))
+	if cost != unknownCost || ssid != "MyWiFi" {
+		test.Fatalf("explicit unknown: got %q/%q, want Unknown/MyWiFi", cost, ssid)
+	}
+	cost, _ = detector.resolveCostAndSSID(unknownCost, "", "", true, start.Add(66*time.Second))
+	if cost != unknownCost {
+		test.Fatalf("after explicit unknown timeout: got %q, want Unknown", cost)
+	}
+}
+
+func TestSharedProbeCacheDeduplicatesAndExpires(test *testing.T) {
+	now := time.Now()
+	var mu sync.Mutex
+	currentTime := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	cache := &probeCache{ttl: 5 * time.Second, now: currentTime}
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	probe := func(ctx context.Context) probeResult {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		return probeResult{rto: 1000 + int(n), cost: "Unrestricted", ssid: "TestNet"}
+	}
+
+	var wg sync.WaitGroup
+	results := make([]probeResult, 3)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		results[0] = cache.get(context.Background(), probe)
+	}()
+	<-started
+	go func() {
+		defer wg.Done()
+		results[1] = cache.get(context.Background(), probe)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if calls.Load() != 1 {
+		test.Fatalf("concurrent calls ran probe %d times, want 1", calls.Load())
+	}
+	if results[0].rto != 1001 || results[1].rto != 1001 {
+		test.Fatalf("unexpected concurrent results: %+v, %+v", results[0], results[1])
+	}
+
+	// Back-to-back call within TTL hits cache.
+	advance(4 * time.Second)
+	results[2] = cache.get(context.Background(), probe)
+	if calls.Load() != 1 || results[2].rto != 1001 {
+		test.Fatalf("within TTL: calls=%d res=%+v, want calls=1 rto=1001", calls.Load(), results[2])
+	}
+
+	// After TTL expires, probe runs again.
+	advance(1 * time.Second)
+	refreshed := cache.get(context.Background(), probe)
+	if calls.Load() != 2 || refreshed.rto != 1002 {
+		test.Fatalf("after TTL: calls=%d res=%+v, want calls=2 rto=1002", calls.Load(), refreshed)
+	}
+}
+
+func TestManualOverrideClearsStaleAutoState(test *testing.T) {
+	detector := &Detector{overridePath: filepath.Join(test.TempDir(), "mode.override")}
+	detector.netsh = func(ctx context.Context, args ...string) ([]byte, error) {
+		switch strings.Join(args, " ") {
+		case "int tcp show global":
+			return []byte("Initial RTO : 2000"), nil
+		case "wlan show interfaces":
+			return []byte("SSID : Hotel-TAS\r\nProfile : Hotel-TAS"), nil
+		case "wlan show profile name=Hotel-TAS":
+			return []byte("Cost : Fixed"), nil
+		default:
+			test.Fatalf("unexpected probe: %v", args)
+			return nil, os.ErrInvalid
+		}
+	}
+	detector.Refresh()
+	if st := detector.Status(); st.EffectiveMode != ModeSatellite || st.SSID != "Hotel-TAS" || st.InitialRTO != 2000 || st.WlanCost != "Fixed" {
+		test.Fatalf("initial auto status unexpected: %+v", st)
+	}
+	if err := detector.SetOverride("broadband-dedup"); err != nil {
+		test.Fatal(err)
+	}
+	st := detector.Status()
+	if st.EffectiveMode != ModeBroadbandDedup || st.SSID != "" || st.InitialRTO != defaultRTO || st.WlanCost != unknownCost {
+		test.Fatalf("manual override kept stale auto fields: %+v", st)
+	}
+	if !detector.fixedUntil.IsZero() || detector.fixedProfile != "" || detector.lastValidCost != "" || detector.lastValidProfile != "" || detector.lastValidSSID != "" || !detector.lastValidAt.IsZero() {
+		test.Fatalf("manual override did not clear grace state: fixedUntil=%v lastValidCost=%q", detector.fixedUntil, detector.lastValidCost)
+	}
+}
+
+func TestSetOverrideAutoBypassesSharedCache(test *testing.T) {
+	origNetsh := osNetsh
+	sharedProbeCache.mu.Lock()
+	origEntry := sharedProbeCache.entry
+	origNow := sharedProbeCache.now
+	now := time.Now()
+	sharedProbeCache.now = func() time.Time { return now }
+	sharedProbeCache.entry = &probeResult{
+		rto:       1000,
+		cost:      "Unrestricted",
+		profile:   "OldNet",
+		ssid:      "OldNet",
+		fetchedAt: now,
+	}
+	sharedProbeCache.mu.Unlock()
+
+	test.Cleanup(func() {
+		osNetsh = origNetsh
+		sharedProbeCache.mu.Lock()
+		sharedProbeCache.entry = origEntry
+		sharedProbeCache.now = origNow
+		sharedProbeCache.mu.Unlock()
+	})
+
+	var calls atomic.Int32
+	osNetsh = func(ctx context.Context, args ...string) ([]byte, error) {
+		switch strings.Join(args, " ") {
+		case "int tcp show global":
+			calls.Add(1)
+			return []byte("Initial RTO : 3000"), nil
+		case "wlan show interfaces":
+			return []byte("SSID : CEAIR-WIFI\r\nProfile : CEAIR-WIFI"), nil
+		case "wlan show profile name=CEAIR-WIFI":
+			return []byte("Cost : Fixed"), nil
+		default:
+			test.Fatalf("unexpected probe: %v", args)
+			return nil, os.ErrInvalid
+		}
+	}
+
+	detector := &Detector{overridePath: filepath.Join(test.TempDir(), "mode.override"), useSharedCache: true}
+	// Polling Refresh() hits warm cache.
+	detector.Refresh()
+	if calls.Load() != 0 || detector.Status().SSID != "OldNet" || detector.Status().InitialRTO != 1000 {
+		test.Fatalf("expected Refresh to hit cache: calls=%d status=%+v", calls.Load(), detector.Status())
+	}
+
+	// Explicit SetOverride("auto") bypasses and refreshes the cache immediately.
+	if err := detector.SetOverride("auto"); err != nil {
+		test.Fatal(err)
+	}
+	if calls.Load() != 1 || detector.Status().EffectiveMode != ModeSatellite || detector.Status().SSID != "CEAIR-WIFI" || detector.Status().InitialRTO != 3000 {
+		test.Fatalf("expected SetOverride(auto) to bypass cache: calls=%d status=%+v", calls.Load(), detector.Status())
+	}
+
+	// Subsequent polling Refresh() reuses the refreshed cache entry.
+	detector.Refresh()
+	if calls.Load() != 1 || detector.Status().SSID != "CEAIR-WIFI" {
+		test.Fatalf("expected Refresh after SetOverride(auto) to reuse refreshed cache: calls=%d status=%+v", calls.Load(), detector.Status())
 	}
 }

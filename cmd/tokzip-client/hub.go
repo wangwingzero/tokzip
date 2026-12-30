@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,15 +32,16 @@ type clientHub struct {
 }
 
 type hubChannel struct {
-	profile hubProfile
-	bridge  *magpieBridge
-	wakeup  chan struct{}
-	mu      sync.Mutex
-	app     *ClientApp
-	failure string
-	gateway string
-	health  *hubRouteHealth
-	paused  bool
+	profile        hubProfile
+	regionHintPath string
+	bridge         *magpieBridge
+	wakeup         chan struct{}
+	mu             sync.Mutex
+	app            *ClientApp
+	failure        string
+	gateway        string
+	health         *hubRouteHealth
+	paused         bool
 }
 
 type hubRouteHealth struct {
@@ -83,9 +85,10 @@ func setHubPause(path string, paused bool) error {
 func newClientHub(config *hubConfig) *clientHub {
 	hub := &clientHub{config: config, ctx: context.Background()}
 	hub.paused.Store(hubPaused(config.Path))
+	regionHintPath := filepath.Join(filepath.Dir(config.Path), "network-region.json")
 	for _, profile := range config.Profiles {
 		channel := &hubChannel{
-			profile: profile, failure: profile.LoadError, paused: hub.paused.Load(),
+			profile: profile, regionHintPath: regionHintPath, failure: profile.LoadError, paused: hub.paused.Load(),
 			wakeup: make(chan struct{}, 1),
 		}
 		if profile.MagpieCLI != "" {
@@ -150,6 +153,9 @@ func (channel *hubChannel) run(ctx context.Context) {
 	}
 	for ctx.Err() == nil {
 		settings := channel.profile.Config
+		if strings.TrimSpace(settings.RegionHintPath) == "" && channel.regionHintPath != "" {
+			settings.RegionHintPath = channel.regionHintPath
+		}
 		ca, err := certs.LoadCA(settings.CertDir)
 		var warning string
 		switch {

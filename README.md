@@ -26,7 +26,11 @@ TokZip 减少 AI 编程助手反复上传长对话、代码和文件的流量，
 
 看板单列已建立的透传连接和实时上下行字节。透传保留原始加密，流量不计入 HTTP 请求明细或节省量。「中继拨号」显示连接中继时使用的路径。「节点识别」仅用于按已配置的上游节点选择中继。
 
-Windows 自动模式在计费热点探测短暂失败时，最多保留最近一次成功识别的计费状态 20 秒。确认切换 Wi-Fi 或读到明确的新费用类型后立即更新。直连中继可按需启用 [SOCKS5 备用路径](AI_DEPLOY.md#relay-fallback)。
+Windows 自动模式默认每 10 秒检测网络状态（单次超时 4 秒，Hub 内多通道共享 5 秒探测缓存）。`netsh` 瞬时超时时最多保留最近一次有效计费状态与 SSID 30 秒，避免空闲 HTTP/2 连接池被误清空；`Fixed` 计费宽限保持 20 秒。确认切换 Wi-Fi 或读到明确的新费用类型后立即更新。直连中继可按需启用 [SOCKS5 备用路径](AI_DEPLOY.md#relay-fallback)。
+
+可选的 `region_auto_direct` 会读取外部网络检测器写入的 `network-region.json`：当 `SSID` 匹配且处于合规海外地区时，中继、小请求和透传自动优先直连，并在请求字节发出前失败时回退上游 SOCKS5（冷却 3 分钟）；`satellite` 模式以及 `CN/HK/MO/RU/BY/KP/IR/SY/CU` 等受限地区始终强制走上游 SOCKS5。运行时可通过本机管理端口 `POST /route?set=auto|direct|proxy` 手动切换。
+
+`imgslim` 现为 `SlimCache` 增加 Base64 索引快查（按 `slim` 开关与 MIME 隔离，热命中跳过 Base64 解码）并为 `RGBA`/`NRGBA`/`YCbCr` 提供直接像素缩放路径。`scripts/hub-watchdog.ps1` 默认监控 `hub.json` 中的全部通道监听端口与管理端口，强杀前先做 `/api/status` JSON 二次复核（避免误杀健康进程）。
 
 使用单实例版时，Windows 监控台的 `A` 启动目标 GUI，`Q` 只退出监控，`-MonitorOnly` 隐藏 `A`。命令行、商店应用、macOS 和 Linux 按[独立启动说明](AI_DEPLOY.md#entrypoints)使用。
 

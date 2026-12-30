@@ -62,10 +62,10 @@ const (
 	AutoBroadbandProbeTimeout       = 8 * time.Second
 	AutoBroadbandDegradeTTL         = 3 * time.Minute
 	AutoBroadbandMinProbeGap        = 10 * time.Second
-	DirectIdleConnTimeout           = 30 * time.Second
+	DirectIdleConnTimeout           = 120 * time.Second
 	DirectHTTP2SendPingTimeout      = 15 * time.Second
 	DirectHTTP2PingTimeout          = 8 * time.Second
-	RelayIdleConnTimeout            = 45 * time.Second
+	RelayIdleConnTimeout            = 180 * time.Second
 	RelayHTTP2SendPingTimeout       = 20 * time.Second
 	RelayHTTP2PingTimeout           = 10 * time.Second
 )
@@ -95,6 +95,9 @@ type Config struct {
 	ImageSlimEnabled   bool           `json:"image_slim_enabled"`
 	ImageSlimBroadband bool           `json:"image_slim_broadband,omitempty"`
 	DirectRelay        bool           `json:"direct_relay"`
+	RegionAutoDirect   bool           `json:"region_auto_direct,omitempty"`
+	RegionHintPath     string         `json:"region_hint_path,omitempty"`
+	RouteOverridePath  string         `json:"route_override_path,omitempty"`
 	OverridePath       string         `json:"override_path"`
 	V2RayConfigPath    string         `json:"v2ray_config_path,omitempty"`
 	BroadbandMinBytes  int            `json:"broadband_min_bytes,omitempty"`
@@ -267,10 +270,20 @@ type ClientApp struct {
 	directNext      atomic.Uint64
 	v2rayHostMu     sync.RWMutex
 	activeProxy     string
-	v2rayLastMod    time.Time
-	v2rayLastSize   int64
-	lastNetSig      atomic.Value
-	autoGuardMu     sync.Mutex
+	v2rayLastMod                time.Time
+	v2rayLastSize               int64
+	routeSigMu                  sync.Mutex
+	lastCostBucket              string
+	lastSSIDNorm                string
+	lastSig                     string
+	lastRouteDirectInit         bool
+	lastRouteDirect             bool
+	upstreamDirectCooldownUntil atomic.Int64
+	regionHintMu                sync.Mutex
+	regionHintCache             regionHintCache
+	routeOverrideMu             sync.Mutex
+	routeOverrideCache          routeOverrideCache
+	autoGuardMu                 sync.Mutex
 	autoGuard       autoBroadbandGuardState
 	guardWakeup     chan struct{}
 	startedAt       time.Time
@@ -641,7 +654,7 @@ func (profile RelayProfile) allowsFallback(upstream string) bool {
 	return profile.DirectRelay && profile.SOCKS5Fallback && upstream != "" && !isDirectUpstream(upstream)
 }
 
-func (relay *relayRuntime) buildClient(upstreamSOCKS5 string) *http.Client {
+func (relay *relayRuntime) buildClient(upstreamSOCKS5 string, dynamicDirect func() bool, allowFallback bool) *http.Client {
 	prof := relay.profile
 	expectedFP := strings.ToLower(strings.TrimSpace(prof.RelayCertSHA256))
 	tr := &http.Transport{
@@ -663,7 +676,9 @@ func (relay *relayRuntime) buildClient(upstreamSOCKS5 string) *http.Client {
 			PingTimeout:     RelayHTTP2PingTimeout,
 		},
 	}
-	if prof.allowsFallback(upstreamSOCKS5) {
+	if dynamicDirect != nil && upstreamSOCKS5 != "" && !isDirectUpstream(upstreamSOCKS5) {
+		tr.DialTLSContext = relay.directThenSOCKS5Dynamic(tr, upstreamSOCKS5, dynamicDirect, allowFallback)
+	} else if prof.allowsFallback(upstreamSOCKS5) {
 		tr.DialTLSContext = relay.directThenSOCKS5(tr, upstreamSOCKS5)
 	} else if prof.dialsDirect(upstreamSOCKS5) {
 		tr.DialContext = (&net.Dialer{
@@ -729,10 +744,10 @@ func (relay *relayRuntime) closeIdleConnections() {
 	}
 }
 
-func (relay *relayRuntime) buildClients(upstreamSOCKS5 string, count int) []*http.Client {
+func (relay *relayRuntime) buildClients(upstreamSOCKS5 string, count int, dynamicDirect func() bool, allowFallback bool) []*http.Client {
 	clients := make([]*http.Client, count)
 	for i := range count {
-		clients[i] = relay.buildClient(upstreamSOCKS5)
+		clients[i] = relay.buildClient(upstreamSOCKS5, dynamicDirect, allowFallback)
 	}
 	return clients
 }
@@ -748,6 +763,7 @@ func (a *ClientApp) closeIdleConnections() {
 	if a == nil {
 		return
 	}
+	a.clearUpstreamDirectCooldown()
 	for _, client := range a.directClients {
 		if client != nil {
 			client.CloseIdleConnections()
@@ -755,11 +771,12 @@ func (a *ClientApp) closeIdleConnections() {
 	}
 	for _, relay := range a.relays {
 		relay.clearDirectCooldown()
+		relay.viaFallback.Store(false)
 		relay.closeIdleConnections()
 	}
 }
 
-func buildDirectClient(upstreamSOCKS5 string) *http.Client {
+func buildDirectClient(app *ClientApp, upstreamSOCKS5 string) *http.Client {
 	directTr := &http.Transport{
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
@@ -779,6 +796,14 @@ func buildDirectClient(upstreamSOCKS5 string) *http.Client {
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext
+	} else if app != nil && upstreamSOCKS5 != "" {
+		directTr.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+		directTr.DialTLSContext = app.dynamicDirectTLSWithConfig(upstreamSOCKS5, directTr.TLSClientConfig)
+		directTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return socks5.Dial(ctx, upstreamSOCKS5, addr)
+		}
 	} else {
 		directTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return socks5.Dial(ctx, upstreamSOCKS5, addr)
@@ -791,6 +816,12 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 	cfg.UpstreamSOCKS5 = resolveUpstreamSOCKS5(cfg)
 	if cfg.BroadbandMinBytes <= 0 {
 		cfg.BroadbandMinBytes = DefaultBroadbandMinBytes
+	}
+	if strings.TrimSpace(cfg.RegionHintPath) == "" {
+		cfg.RegionHintPath = defaultRegionHintPath()
+	}
+	if strings.TrimSpace(cfg.RouteOverridePath) == "" {
+		cfg.RouteOverridePath = defaultRouteOverridePath(cfg.OverridePath)
 	}
 	cfg.RelayFastConns = resolveRelayPoolSize(cfg.RelayFastConns, DefaultRelayFastConns)
 	cfg.RelayBulkConns = resolveRelayPoolSize(cfg.RelayBulkConns, DefaultRelayBulkConns)
@@ -825,8 +856,16 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 			known:        protocol.NewKnownSetWithTTL(ClientKnownSetMax, ClientKnownSetTTL),
 			knownRecipes: protocol.NewRecipeCache(ClientRecipeCacheMax, ClientRecipeCacheTTL),
 		}
-		rt.fastClients = rt.buildClients(cfg.UpstreamSOCKS5, cfg.RelayFastConns)
-		rt.bulkClients = rt.buildClients(cfg.UpstreamSOCKS5, cfg.RelayBulkConns)
+		var dynDirect func() bool
+		allowFallback := cfg.RegionAutoDirect || prof.SOCKS5Fallback
+		if cfg.UpstreamSOCKS5 != "" && !isDirectUpstream(cfg.UpstreamSOCKS5) {
+			p := prof
+			dynDirect = func() bool {
+				return app.relayShouldDialDirect(p)
+			}
+		}
+		rt.fastClients = rt.buildClients(cfg.UpstreamSOCKS5, cfg.RelayFastConns, dynDirect, allowFallback)
+		rt.bulkClients = rt.buildClients(cfg.UpstreamSOCKS5, cfg.RelayBulkConns, dynDirect, allowFallback)
 		app.relays = append(app.relays, rt)
 		if prof.Default && !prof.NodeBound && app.defaultRelay == nil {
 			app.defaultRelay = rt
@@ -838,7 +877,7 @@ func NewClientApp(cfg Config, ca *certs.CA) *ClientApp {
 
 	app.directClients = make([]*http.Client, cfg.RelayFastConns)
 	for i := range app.directClients {
-		app.directClients[i] = buildDirectClient(cfg.UpstreamSOCKS5)
+		app.directClients[i] = buildDirectClient(app, cfg.UpstreamSOCKS5)
 	}
 	app.refreshV2RayHost()
 	return app
@@ -892,6 +931,7 @@ func (a *ClientApp) run(ctx context.Context, ready func()) error {
 	adminMux.HandleFunc("/stats", a.handleStats)
 	adminMux.HandleFunc("/reset-stats", a.handleResetStats)
 	adminMux.HandleFunc("/mode", a.handleMode)
+	adminMux.HandleFunc("/route", a.handleRoute)
 	adminMux.HandleFunc("/relay-health", a.handleRelayHealth)
 	adminMux.HandleFunc("/", a.handleDashboard)
 	adminSrv := &http.Server{
@@ -1036,33 +1076,36 @@ func (a *ClientApp) resolveOperationalRelay(effMode netdetect.Mode, primary *rel
 
 func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 	st := a.detector.Status()
-	effMode, selRelay := a.selectRoute(st)
 	now := time.Now()
+	rs := a.regionDirectState(st, now)
+	effMode, selRelay := a.selectRouteWithState(st, rs)
 	opRelay, usedFallback := a.resolveOperationalRelay(effMode, selRelay, now)
 	proxyHost := a.activeProxyHost()
 	activeRelayName := ""
 	relayDial := ""
 	var fallbackEnabled, fallbackActive bool
 	cbRemaining := int64(0)
-	if opRelay != nil {
-		activeRelayName = opRelay.profile.Name
-		relayDial = "socks5"
-		if opRelay.profile.dialsDirect(a.cfg.UpstreamSOCKS5) {
+	targetRelay := opRelay
+	if targetRelay == nil {
+		targetRelay = selRelay
+	}
+	if targetRelay != nil {
+		activeRelayName = targetRelay.profile.Name
+		if isDirectUpstream(a.cfg.UpstreamSOCKS5) {
 			relayDial = "direct"
+			fallbackEnabled = false
+		} else {
+			relayDial = "socks5"
+			if a.relayShouldDialDirectFromState(targetRelay.profile, rs) {
+				relayDial = "direct"
+			}
+			fallbackEnabled = a.cfg.RegionAutoDirect || targetRelay.profile.SOCKS5Fallback
 		}
-		fallbackEnabled = opRelay.profile.allowsFallback(a.cfg.UpstreamSOCKS5)
-		fallbackActive = fallbackEnabled && opRelay.viaFallback.Load()
-		cbRemaining = 0
-	} else if selRelay != nil {
-		activeRelayName = selRelay.profile.Name
-		relayDial = "socks5"
-		if selRelay.profile.dialsDirect(a.cfg.UpstreamSOCKS5) {
-			relayDial = "direct"
-		}
-		fallbackEnabled = selRelay.profile.allowsFallback(a.cfg.UpstreamSOCKS5)
-		fallbackActive = fallbackEnabled && selRelay.viaFallback.Load()
-		if rem := time.Unix(0, selRelay.circuitUntil.Load()).Sub(now); rem > 0 {
-			cbRemaining = int64((rem + time.Second - 1) / time.Second)
+		fallbackActive = fallbackEnabled && relayDial == "direct" && targetRelay.viaFallback.Load()
+		if opRelay == nil {
+			if rem := time.Unix(0, selRelay.circuitUntil.Load()).Sub(now); rem > 0 {
+				cbRemaining = int64((rem + time.Second - 1) / time.Second)
+			}
 		}
 	}
 	raw := a.totalRawBytes.Load()
@@ -1152,6 +1195,11 @@ func (a *ClientApp) statsSnapshot(limit int) map[string]any {
 		"relay_dial":                relayDial,
 		"relay_fallback_enabled":    fallbackEnabled,
 		"relay_fallback_active":     fallbackActive,
+		"overseas_direct_active":    rs.Active,
+		"network_region":            rs.Region,
+		"route_override":            rs.Override,
+		"route_reason":              rs.Reason,
+		"wlan_ssid":                 st.SSID,
 		"auto_broadband":            a.cfg.AutoBroadband,
 		"auto_broadband_degraded":   abDegraded,
 		"auto_broadband_reason":     abReason,
@@ -2049,8 +2097,42 @@ func (a *ClientApp) runAutoBroadbandGuard(ctx context.Context, stop <-chan struc
 }
 
 func (a *ClientApp) selectRoute(base netdetect.Status) (netdetect.Mode, *relayRuntime) {
-	sig := fmt.Sprintf("%s|%s", base.EffectiveMode, base.WlanCost)
-	if prev, _ := a.lastNetSig.Swap(sig).(string); prev != "" && prev != sig {
+	return a.selectRouteWithState(base, a.regionDirectState(base, time.Now()))
+}
+
+func (a *ClientApp) selectRouteWithState(base netdetect.Status, rs RouteState) (netdetect.Mode, *relayRuntime) {
+	wcost := strings.TrimSpace(base.WlanCost)
+	a.routeSigMu.Lock()
+	costBucket := a.lastCostBucket
+	switch {
+	case strings.EqualFold(wcost, "Fixed"):
+		costBucket = "fixed"
+	case wcost == "" || strings.EqualFold(wcost, "Unknown"):
+		if costBucket == "" {
+			costBucket = "normal"
+		}
+	default:
+		costBucket = "normal"
+	}
+	ssidNorm := a.lastSSIDNorm
+	if trimmed := strings.ToLower(strings.TrimSpace(base.SSID)); trimmed != "" {
+		ssidNorm = trimmed
+	}
+	a.lastCostBucket = costBucket
+	a.lastSSIDNorm = ssidNorm
+	sig := fmt.Sprintf("%s|%s|%s|%t", base.EffectiveMode, costBucket, ssidNorm, rs.Active)
+	prevSig := a.lastSig
+	a.lastSig = sig
+	prevDirectInit := a.lastRouteDirectInit
+	prevDirect := a.lastRouteDirect
+	a.lastRouteDirectInit = true
+	a.lastRouteDirect = rs.Active
+	a.routeSigMu.Unlock()
+	if prevDirectInit && prevDirect != rs.Active {
+		log.Printf("[ROUTE] region direct transitioned: %t -> %t (reason=%s region=%q ssid=%q override=%s)",
+			prevDirect, rs.Active, rs.Reason, rs.Region, rs.SSID, rs.Override)
+	}
+	if prevSig != "" && prevSig != sig {
 		a.closeIdleConnections()
 	}
 	if a.hubPaused.Load() || strings.EqualFold(strings.TrimSpace(base.Override), string(netdetect.ModeBypass)) {
@@ -2118,16 +2200,7 @@ func (writer tunnelWriter) Write(data []byte) (int, error) {
 
 func (a *ClientApp) passthrough(parent context.Context, c net.Conn, br *bufio.Reader, prefix []byte, target string) {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-	var (
-		up  net.Conn
-		err error
-	)
-	if isDirectUpstream(a.cfg.UpstreamSOCKS5) {
-		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-		up, err = d.DialContext(ctx, "tcp", target)
-	} else {
-		up, err = socks5.Dial(ctx, a.cfg.UpstreamSOCKS5, target)
-	}
+	up, err := a.dialPassthrough(ctx, target)
 	cancel()
 	if err != nil {
 		return

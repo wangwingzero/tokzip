@@ -23,8 +23,10 @@ const (
 	ModeBypass            Mode = "bypass"
 	defaultRTO                 = 1000
 	unknownCost                = "Unknown"
-	probeTimeout               = 1500 * time.Millisecond
+	probeTimeout               = 4 * time.Second
 	fixedCostGrace             = 20 * time.Second
+	validCostGrace             = 30 * time.Second
+	sharedProbeCacheTTL        = 5 * time.Second
 )
 
 type Status struct {
@@ -32,18 +34,68 @@ type Status struct {
 	Override      string `json:"override"`
 	InitialRTO    int    `json:"initial_rto_ms"`
 	WlanCost      string `json:"wlan_cost"`
+	SSID          string `json:"ssid,omitempty"`
 	UpdatedAt     string `json:"updated_at"`
 }
 
 type Detector struct {
-	overridePath string
-	netsh        netshCommand
-	mu           sync.RWMutex
-	generation   uint64
-	status       Status
-	fixedUntil   time.Time
-	fixedProfile string
+	overridePath     string
+	netsh            netshCommand
+	useSharedCache   bool
+	mu               sync.RWMutex
+	generation       uint64
+	status           Status
+	fixedUntil       time.Time
+	fixedProfile     string
+	lastValidCost    string
+	lastValidProfile string
+	lastValidSSID    string
+	lastValidAt      time.Time
 }
+
+type probeResult struct {
+	rto          int
+	cost         string
+	profile      string
+	ssid         string
+	costTimedOut bool
+	fetchedAt    time.Time
+}
+
+type probeCache struct {
+	mu    sync.Mutex
+	ttl   time.Duration
+	entry *probeResult
+	now   func() time.Time
+}
+
+var sharedProbeCache = &probeCache{
+	ttl: sharedProbeCacheTTL,
+	now: time.Now,
+}
+
+func (c *probeCache) get(ctx context.Context, probe func(context.Context) probeResult) probeResult {
+	return c.fetch(ctx, false, probe)
+}
+
+func (c *probeCache) refresh(ctx context.Context, probe func(context.Context) probeResult) probeResult {
+	return c.fetch(ctx, true, probe)
+}
+
+func (c *probeCache) fetch(ctx context.Context, bypassCache bool, probe func(context.Context) probeResult) probeResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	if !bypassCache && c.entry != nil && now.Sub(c.entry.fetchedAt) < c.ttl {
+		return *c.entry
+	}
+	res := probe(ctx)
+	res.fetchedAt = c.now()
+	c.entry = &res
+	return res
+}
+
+var osNetsh netshCommand = runNetsh
 
 type netshCommand func(context.Context, ...string) ([]byte, error)
 
@@ -65,14 +117,14 @@ func NewDetector(overridePath string) *Detector {
 	}
 	detector := &Detector{overridePath: overridePath}
 	if runtime.GOOS == "windows" {
-		detector.netsh = runNetsh
+		detector.useSharedCache = true
 	}
 	detector.Refresh()
 	return detector
 }
 
 func (d *Detector) Start(stop <-chan struct{}) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	go func() {
 		defer ticker.Stop()
 		for {
@@ -136,8 +188,75 @@ func (detector *Detector) effectiveCost(cost, profile string, now time.Time) str
 	return cost
 }
 
+func (detector *Detector) clearLastValid() {
+	detector.lastValidCost = ""
+	detector.lastValidProfile = ""
+	detector.lastValidSSID = ""
+	detector.lastValidAt = time.Time{}
+}
+
+func (detector *Detector) resolveCostAndSSID(rawCost, profile, ssid string, costTimedOut bool, now time.Time) (string, string) {
+	effectiveSSID := ssid
+	if effectiveSSID == "" {
+		effectiveSSID = profile
+	}
+	if costTimedOut {
+		if profile != "" && !strings.EqualFold(profile, detector.lastValidProfile) {
+			detector.clearLastValid()
+			return detector.effectiveCost(rawCost, profile, now), effectiveSSID
+		}
+		if detector.lastValidCost != "" && detector.lastValidCost != unknownCost && now.Sub(detector.lastValidAt) < validCostGrace {
+			if effectiveSSID == "" {
+				effectiveSSID = detector.lastValidSSID
+				if effectiveSSID == "" {
+					effectiveSSID = detector.lastValidProfile
+				}
+			}
+			return detector.lastValidCost, effectiveSSID
+		}
+		return detector.effectiveCost(rawCost, profile, now), effectiveSSID
+	}
+	if rawCost == "" || strings.EqualFold(rawCost, unknownCost) || rawCost == "未知" {
+		cost := detector.effectiveCost(rawCost, profile, now)
+		if cost == unknownCost {
+			detector.clearLastValid()
+		}
+		return cost, effectiveSSID
+	}
+	cost := detector.effectiveCost(rawCost, profile, now)
+	detector.lastValidCost = cost
+	detector.lastValidProfile = profile
+	detector.lastValidSSID = effectiveSSID
+	detector.lastValidAt = now
+	return cost, effectiveSSID
+}
+
+func (detector *Detector) runProbe(ctx context.Context, bypassCache bool) probeResult {
+	if detector.useSharedCache && detector.netsh == nil {
+		return sharedProbeCache.fetch(ctx, bypassCache, func(ctx context.Context) probeResult {
+			rto, cost, profile, ssid, costTimedOut := probeWindowsNetState(ctx, osNetsh)
+			return probeResult{
+				rto:          rto,
+				cost:         cost,
+				profile:      profile,
+				ssid:         ssid,
+				costTimedOut: costTimedOut,
+			}
+		})
+	}
+	rto, cost, profile, ssid, costTimedOut := probeWindowsNetState(ctx, detector.netsh)
+	return probeResult{
+		rto:          rto,
+		cost:         cost,
+		profile:      profile,
+		ssid:         ssid,
+		costTimedOut: costTimedOut,
+	}
+}
+
 func (detector *Detector) update(override string) error {
 	detector.mu.Lock()
+	explicitAuto := override == "auto"
 	if override == "" {
 		data, err := os.ReadFile(detector.overridePath)
 		if err != nil && !os.IsNotExist(err) && detector.status.Override != "" {
@@ -150,21 +269,21 @@ func (detector *Detector) update(override string) error {
 		return err
 	}
 	detector.generation++
-	rto, cost := detector.status.InitialRTO, detector.status.WlanCost
+	rto, cost, ssid := detector.status.InitialRTO, detector.status.WlanCost, detector.status.SSID
 	effective := Mode(override)
 	if override == "auto" {
 		generation := detector.generation
 		detector.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-		var profile string
-		rto, cost, profile = probeWindowsNetState(ctx, detector.netsh)
+		res := detector.runProbe(ctx, explicitAuto)
 		cancel()
 		detector.mu.Lock()
 		if detector.generation != generation {
 			detector.mu.Unlock()
 			return nil
 		}
-		cost = detector.effectiveCost(cost, profile, time.Now())
+		rto = res.rto
+		cost, ssid = detector.resolveCostAndSSID(res.cost, res.profile, res.ssid, res.costTimedOut, time.Now())
 		switch {
 		case rto >= 1500:
 			effective = ModeSatellite
@@ -173,14 +292,18 @@ func (detector *Detector) update(override string) error {
 		default:
 			effective = ModeBypass
 		}
-	} else if cost == "" {
-		rto, cost = defaultRTO, unknownCost
+	} else {
+		rto, cost, ssid = defaultRTO, unknownCost, ""
+		detector.clearLastValid()
+		detector.fixedUntil = time.Time{}
+		detector.fixedProfile = ""
 	}
 	detector.status = Status{
 		EffectiveMode: effective,
 		Override:      override,
 		InitialRTO:    rto,
 		WlanCost:      cost,
+		SSID:          ssid,
 		UpdatedAt:     time.Now().Format(time.RFC3339),
 	}
 	detector.mu.Unlock()
@@ -201,10 +324,10 @@ func runNetsh(ctx context.Context, args ...string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
-func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cost, name string) {
+func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cost, profileName, ssidName string, costTimedOut bool) {
 	rto, cost = defaultRTO, unknownCost
 	if netsh == nil {
-		return rto, cost, ""
+		return rto, cost, "", "", false
 	}
 
 	if out, err := netsh(ctx, "int", "tcp", "show", "global"); err == nil {
@@ -216,26 +339,32 @@ func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cos
 	}
 
 	if ctx.Err() != nil {
-		return rto, cost, ""
+		return rto, cost, "", "", true
 	}
 	interfaces, err := netsh(ctx, "wlan", "show", "interfaces")
 	if err != nil || ctx.Err() != nil {
-		return rto, cost, ""
+		return rto, cost, "", "", true
 	}
-	profile := profileRe.FindSubmatch(interfaces)
-	if len(profile) != 2 {
-		profile = ssidRe.FindSubmatch(interfaces)
+	if match := profileRe.FindSubmatch(interfaces); len(match) == 2 {
+		profileName = strings.TrimSpace(string(match[1]))
 	}
-	if len(profile) != 2 {
-		return rto, cost, ""
+	if match := ssidRe.FindSubmatch(interfaces); len(match) == 2 {
+		ssidName = strings.TrimSpace(string(match[1]))
 	}
-	name = strings.TrimSpace(string(profile[1]))
-	if name == "" {
-		return rto, cost, ""
+	lookupName := profileName
+	if lookupName == "" {
+		lookupName = ssidName
+		profileName = ssidName
 	}
-	output, err := netsh(ctx, "wlan", "show", "profile", "name="+name)
+	if ssidName == "" {
+		ssidName = profileName
+	}
+	if lookupName == "" {
+		return rto, cost, "", "", false
+	}
+	output, err := netsh(ctx, "wlan", "show", "profile", "name="+lookupName)
 	if err != nil {
-		return rto, cost, name
+		return rto, cost, profileName, ssidName, true
 	}
 	if match := costRe.FindSubmatch(output); len(match) == 2 {
 		cost = string(match[1])
@@ -246,5 +375,5 @@ func probeWindowsNetState(ctx context.Context, netsh netshCommand) (rto int, cos
 			cost = "Unrestricted"
 		}
 	}
-	return rto, cost, name
+	return rto, cost, profileName, ssidName, false
 }
