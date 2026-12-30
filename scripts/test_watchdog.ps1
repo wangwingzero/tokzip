@@ -12,9 +12,10 @@ function Assert-Check {
 }
 
 $script:Checks = 0
-. $watchdog
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('tokzip-wd-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+. $watchdog -HubDir $tmp -Port 65501 -AdminPort 0 -NoStart
+$script:MonitorPorts = @()
 $logFile = Join-Path $tmp 'watchdog-test.log'
 try {
     $manifest = Join-Path $tmp 'hub.json'
@@ -22,6 +23,15 @@ try {
     Assert-Check ((Get-ManifestAdminPort -ManifestPath $manifest -FallbackPort 10849) -eq 19849) 'Manifest admin_addr port must be parsed'
     Assert-Check ((Get-ManifestAdminPort -ManifestPath (Join-Path $tmp 'missing.json') -FallbackPort 10849) -eq 10849) 'Missing manifest must fall back to AdminPort'
     Assert-Check ((Get-ManifestAdminPort -ManifestPath $manifest -FallbackPort 0) -eq 0) 'Zero AdminPort must disable admin check'
+
+    $mpDir = Join-Path $tmp 'mp-profile'
+    New-Item -ItemType Directory -Path $mpDir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $mpDir 'config.json') -Value '{"listen_addr":"127.0.0.1:19828"}' -Encoding UTF8
+    $mpManifest = Join-Path $tmp 'mp-hub.json'
+    Set-Content -LiteralPath $mpManifest -Value '{"admin_addr":"127.0.0.1:19849","profiles":[{"name":"TestApp","data_dir":"mp-profile"}]}' -Encoding UTF8
+    $mpPorts = @(Get-ManifestMonitorPorts -ManifestPath $mpManifest -FallbackPort 19838 -FallbackAdminPort 19849)
+    Assert-Check (($mpPorts -join ',') -eq '19828,19838,19849') 'Get-ManifestMonitorPorts must include profile, primary, and admin ports'
+    $script:MonitorPorts = @()
 
     # 2. Port probing (open vs closed)
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
